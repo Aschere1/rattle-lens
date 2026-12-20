@@ -1,0 +1,1542 @@
+#!/usr/bin/env node
+
+// src/cli.ts
+import { readFileSync, readdirSync, statSync } from "node:fs";
+import { join, relative, resolve } from "node:path";
+
+// src/core/humanizer.ts
+var CLAUSE_PREFIX = {
+  requires: "Caller must ensure",
+  ensures: "Guarantees on return",
+  always: "Must hold across every IO step",
+  total_if: "Always terminates if",
+  panics_only_if: "May panic only if",
+  ensures_panic: "Guaranteed to panic if",
+  limited_to: "Restricts execution to"
+};
+function cleanSpaces(text) {
+  return text.replace(/\s+/g, " ").trim();
+}
+function splitTopLevel(expr, sep) {
+  const parts = [];
+  let depth = 0;
+  let current = "";
+  for (let i = 0; i < expr.length; i++) {
+    const ch = expr[i];
+    if (ch === "(" || ch === "{" || ch === "[") depth++;
+    else if (ch === ")" || ch === "}" || ch === "]") depth = Math.max(0, depth - 1);
+    if (depth === 0 && expr.startsWith(sep, i)) {
+      parts.push(current.trim());
+      current = "";
+      i += sep.length - 1;
+      continue;
+    }
+    current += ch;
+  }
+  if (current.trim()) parts.push(current.trim());
+  return parts;
+}
+function translateAtom(input) {
+  let s = cleanSpaces(input);
+  while (s.startsWith("(") && s.endsWith(")")) {
+    let depth = 0;
+    let wrapsWhole = true;
+    for (let i = 0; i < s.length - 1; i++) {
+      if (s[i] === "(") depth++;
+      else if (s[i] === ")") depth--;
+      if (depth === 0) {
+        wrapsWhole = false;
+        break;
+      }
+    }
+    if (wrapsWhole) s = s.slice(1, -1).trim();
+    else break;
+  }
+  s = s.replace(
+    /\(([a-zA-Z_][\w-]*)\s*:\s*([^)]+)\)\s*→\s*/g,
+    "for any $1 of type $2, "
+  );
+  s = s.replace(/λ\s*([a-zA-Z_][\w-]*)\s*\.\s*/g, "for each element $1, ");
+  s = s.replace(/specs\.All\s+([^\s]+)\s+/g, "all items in $1 satisfy: ");
+  s = s.replace(/specs\.Any\s+([^\s]+)\s+/g, "some item in $1 satisfies: ");
+  s = s.replace(/specs\.IsAt\s+([^\s]+)\s+([^\s]+)\s+([^\s]+)/g, "$3 is the element at index $2 of $1");
+  s = s.replace(/specs\.set\s+([^\s]+)\s+([^\s]+)\s+([^\s]+)/g, "$1 with index $2 replaced by $3");
+  s = s.replace(/Prints\s+([^\s]+)\s+\(([^)]+)\)/g, "the compiled program prints ($2) from bytes $1");
+  s = s.replace(/length\s+self\.now/g, "the current length of self");
+  s = s.replace(/length\s+self\.old/g, "the length of self before the call");
+  s = s.replace(/length\s+self\.new/g, "the length of self after the call");
+  s = s.replace(/record\s*\{\s*now\s*=\s*([^}]+)\s*\}/g, "state $1");
+  s = s.replace(/this-call/g, "this call");
+  s = s.replace(/\b([a-zA-Z_][\w]*)\.old\b/g, "$1 (before call)");
+  s = s.replace(/\b([a-zA-Z_][\w]*)\.new\b/g, "$1 (after call)");
+  s = s.replace(/\b([a-zA-Z_][\w]*)\.now\b/g, "$1 (current value)");
+  s = s.replace(/\s*\+\+\s*/g, " appended with ");
+  s = s.replace(/\s*≡\s*/g, " equals ");
+  s = s.replace(/\s*≠\s*/g, " does not equal ");
+  s = s.replace(/\s*≤\s*/g, " is at most ");
+  s = s.replace(/\s*≥\s*/g, " is at least ");
+  s = s.replace(/\s*<\s*/g, " is less than ");
+  s = s.replace(/\s*>\s*/g, " is greater than ");
+  s = s.replace(/\[\]/g, "an empty list");
+  s = s.replace(/\[\s*([^\]]+)\s*\]/g, "single-item list [$1]");
+  s = s.replace(/×/g, " AND ");
+  s = s.replace(/→/g, " implies ");
+  s = s.replace(/⊥/g, "contradiction (false)");
+  s = s.replace(/\btwin\.([a-zA-Z_][\w]*)/g, "spec model $1");
+  return cleanSpaces(s).replace(/,\s+implies/g, ",");
+}
+function humanizeClause(clause) {
+  const tags = [clause.kind];
+  if (clause.label) tags.push(`label:${clause.label}`);
+  if (clause.isIo) tags.push("io");
+  if (clause.isStarred) tags.push("starred");
+  const body = cleanSpaces(clause.body);
+  if (!body) {
+    return {
+      clause,
+      plainEnglish: `${CLAUSE_PREFIX[clause.kind]}: (empty clause).`,
+      tags
+    };
+  }
+  let translated;
+  const impliesParts = splitTopLevel(body, "\u2192");
+  if (impliesParts.length === 2) {
+    const cond = translateAtom(impliesParts[0]);
+    const consParts = splitTopLevel(impliesParts[1], "\xD7");
+    const cons = consParts.map(translateAtom).join("; and ");
+    translated = `if ${cond}, then ${cons}`;
+  } else {
+    const andParts = splitTopLevel(body, "\xD7");
+    if (andParts.length > 1) {
+      translated = andParts.map(translateAtom).join("; and ");
+    } else {
+      translated = translateAtom(body);
+    }
+  }
+  const labelNote = clause.label ? ` (${clause.label.replace(/_/g, " ")})` : "";
+  const ioNote = clause.isIo ? " [IO trace]" : "";
+  const starNote = clause.isStarred ? " [raw-memory / owned clause*]" : "";
+  return {
+    clause,
+    plainEnglish: `${CLAUSE_PREFIX[clause.kind]}${labelNote}${ioNote}${starNote}: ${translated}.`,
+    tags
+  };
+}
+function humanizeFunction(fn) {
+  const guarantees = [];
+  const warnings = [];
+  if (fn.inExternBlock || fn.isExtern) {
+    warnings.push("Foreign (extern) contract is an unchecked axiom \u2014 Rattle assumes it without proof.");
+  }
+  if (fn.hasUnconfined) {
+    warnings.push("Marked #[unconfined] \u2014 may perform exit or unconfined system effects.");
+  }
+  if (fn.effectiveTotal) {
+    guarantees.push("Total (claimed to terminate on all valid inputs, assuming no OOM/stack overflow).");
+  } else if (fn.clauses.some((c) => c.kind === "total_if")) {
+    guarantees.push("Conditionally total (depends on total_if condition).");
+  } else {
+    guarantees.push("Partial (termination not guaranteed).");
+  }
+  if (fn.effectiveNeverPanics) {
+    guarantees.push("Never panics (claimed across all non-abort executions).");
+  } else if (fn.clauses.some((c) => c.kind === "panics_only_if")) {
+    guarantees.push("May panic under its panics_only_if condition.");
+  }
+  if (!fn.isMain && fn.clauses.some((c) => c.isIo) && !fn.hasAlwaysIo) {
+    warnings.push("Has requires/ensures io without always io \u2014 allows arbitrary IO.");
+  }
+  if (fn.isMain && !fn.hasAlwaysIo && !fn.clauses.some((c) => c.kind === "limited_to")) {
+    warnings.push("Entrypoint main has no always io or limited_to restriction.");
+  }
+  return {
+    name: fn.name,
+    line: fn.line,
+    signature: fn.signatureRaw.replace(/\s+/g, " ").trim(),
+    guarantees,
+    warnings,
+    clauses: fn.clauses.map(humanizeClause)
+  };
+}
+
+// src/core/markdown.ts
+function severityBadge(severity) {
+  if (severity === "critical") return "CRITICAL";
+  if (severity === "high") return "HIGH";
+  return "MEDIUM";
+}
+function buildMarkdownReport(result) {
+  const { file, metrics, findings } = result;
+  const lines = [];
+  lines.push(`## rattle-lens Audit \u2014 \`${file.filename}\``);
+  lines.push("");
+  lines.push(
+    `**Trust Score:** \`${metrics.score}/100\` (**Grade ${metrics.grade}**) \xB7 **Critical:** ${metrics.critical} \xB7 **High:** ${metrics.high} \xB7 **Medium:** ${metrics.medium}`
+  );
+  lines.push("");
+  lines.push(
+    `> Static contract & threat-model audit based on \`anthropics/rattle\` docs (not an AnTT proof check).`
+  );
+  lines.push("");
+  if (findings.length === 0) {
+    lines.push("No trust-boundary issues detected by rules `RT-001`\u2013`RT-012`.");
+    return lines.join("\n");
+  }
+  lines.push("| Severity | Rule | Line | Finding | Threat Model Ref |");
+  lines.push("| :--- | :--- | :--- | :--- | :--- |");
+  for (const f of findings) {
+    const lineRef = f.endLine > f.line ? `L${f.line}\u2013L${f.endLine}` : `L${f.line}`;
+    const safeTitle = f.title.replace(/\|/g, "\\|");
+    lines.push(
+      `| **${severityBadge(f.severity)}** | \`${f.ruleId}\` | \`${lineRef}\` | ${safeTitle} | \`${f.threatModelRef}\` |`
+    );
+  }
+  lines.push("");
+  lines.push("### Key Remediation Notes");
+  lines.push("");
+  for (const f of findings.slice(0, 8)) {
+    lines.push(`- **${f.ruleId} (L${f.line})**: ${f.remediation}`);
+  }
+  if (findings.length > 8) {
+    lines.push(`- _\u2026and ${findings.length - 8} additional findings._`);
+  }
+  lines.push("");
+  lines.push("_Generated by [rattle-lens](https://rattle.sorencraft.com/) (MIT, unofficial tool)._");
+  return lines.join("\n");
+}
+function buildRepoMarkdownReport(repo) {
+  const lines = [];
+  lines.push(`## rattle-lens Repository Audit`);
+  lines.push("");
+  lines.push(
+    `**Files Scanned:** ${repo.files.length} \xB7 **Overall Trust Score:** \`${repo.score}/100\` (**Grade ${repo.grade}**) \xB7 **Critical:** ${repo.critical} \xB7 **High:** ${repo.high} \xB7 **Medium:** ${repo.medium}`
+  );
+  lines.push("");
+  if (repo.totalFindings === 0) {
+    lines.push("No trust-boundary issues detected across scanned files.");
+    return lines.join("\n");
+  }
+  lines.push("| File | Severity | Rule | Line | Finding |");
+  lines.push("| :--- | :--- | :--- | :--- | :--- |");
+  for (const fileRes of repo.files) {
+    for (const f of fileRes.findings) {
+      const safeTitle = f.title.replace(/\|/g, "\\|");
+      lines.push(
+        `| \`${fileRes.file.filename}\` | **${severityBadge(f.severity)}** | \`${f.ruleId}\` | \`L${f.line}\` | ${safeTitle} |`
+      );
+    }
+  }
+  lines.push("");
+  lines.push("> Static audit only \u2014 verify real soundness with Rattle + AnTT and inspect `NAME.verdict.axioms`.");
+  return lines.join("\n");
+}
+
+// src/core/parser.ts
+function detectFileKind(filename) {
+  const lower = filename.toLowerCase();
+  const base = lower.split("/").pop() ?? lower;
+  if (base === "build" || base === "build.bazel" || base.endsWith(".bzl")) {
+    return "bazel";
+  }
+  if (base.endsWith(".antt")) {
+    return "antt";
+  }
+  return "rattle";
+}
+function stripRustCommentsAndStrings(source) {
+  const out = [];
+  let i = 0;
+  const n = source.length;
+  while (i < n) {
+    const ch = source[i];
+    const next = source[i + 1];
+    if (ch === "/" && next === "/") {
+      out.push(" ", " ");
+      i += 2;
+      while (i < n && source[i] !== "\n") {
+        out.push(" ");
+        i++;
+      }
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      let depth = 1;
+      out.push(" ", " ");
+      i += 2;
+      while (i < n && depth > 0) {
+        if (source[i] === "/" && source[i + 1] === "*") {
+          depth++;
+          out.push(" ", " ");
+          i += 2;
+        } else if (source[i] === "*" && source[i + 1] === "/") {
+          depth--;
+          out.push(" ", " ");
+          i += 2;
+        } else {
+          out.push(source[i] === "\n" ? "\n" : " ");
+          i++;
+        }
+      }
+      continue;
+    }
+    if (ch === "r" && (next === '"' || next === "#")) {
+      let hashes = 0;
+      let j = i + 1;
+      while (j < n && source[j] === "#") {
+        hashes++;
+        j++;
+      }
+      if (source[j] === '"') {
+        out.push(" ");
+        for (let k = 0; k < hashes; k++) out.push(" ");
+        out.push('"');
+        i = j + 1;
+        while (i < n) {
+          if (source[i] === '"') {
+            let matched = true;
+            for (let k = 1; k <= hashes; k++) {
+              if (source[i + k] !== "#") {
+                matched = false;
+                break;
+              }
+            }
+            if (matched) {
+              out.push('"');
+              for (let k = 0; k < hashes; k++) out.push(" ");
+              i += hashes + 1;
+              break;
+            }
+          }
+          out.push(source[i] === "\n" ? "\n" : " ");
+          i++;
+        }
+        continue;
+      }
+    }
+    if (ch === '"') {
+      out.push('"');
+      i++;
+      while (i < n) {
+        if (source[i] === "\\" && i + 1 < n) {
+          out.push(" ", source[i + 1] === "\n" ? "\n" : " ");
+          i += 2;
+          continue;
+        }
+        if (source[i] === '"') {
+          out.push('"');
+          i++;
+          break;
+        }
+        out.push(source[i] === "\n" ? "\n" : " ");
+        i++;
+      }
+      continue;
+    }
+    if (ch === "'") {
+      if (next === "\\") {
+        const end = source.indexOf("'", i + 2);
+        if (end !== -1 && end - i <= 8) {
+          out.push("'");
+          for (let k = i + 1; k < end; k++) out.push(" ");
+          out.push("'");
+          i = end + 1;
+          continue;
+        }
+      } else if (i + 2 < n && source[i + 2] === "'") {
+        out.push("'", " ", "'");
+        i += 3;
+        continue;
+      }
+    }
+    out.push(ch);
+    i++;
+  }
+  return out.join("");
+}
+function buildLineStarts(source) {
+  const starts = [0];
+  for (let i = 0; i < source.length; i++) {
+    if (source[i] === "\n") starts.push(i + 1);
+  }
+  return starts;
+}
+function offsetToLine(offset, lineStarts) {
+  let lo = 0;
+  let hi = lineStarts.length - 1;
+  while (lo <= hi) {
+    const mid = lo + hi >> 1;
+    if (lineStarts[mid] <= offset) lo = mid + 1;
+    else hi = mid - 1;
+  }
+  return Math.max(1, hi + 1);
+}
+function findMatchingBrace(text, openIdx) {
+  if (text[openIdx] !== "{") return -1;
+  let depth = 0;
+  for (let i = openIdx; i < text.length; i++) {
+    if (text[i] === "{") depth++;
+    else if (text[i] === "}") {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+function findMatchingParen(text, openIdx) {
+  if (text[openIdx] !== "(") return -1;
+  let depth = 0;
+  for (let i = openIdx; i < text.length; i++) {
+    if (text[i] === "(") depth++;
+    else if (text[i] === ")") {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+function skipWs(text, idx) {
+  let i = idx;
+  while (i < text.length && /\s/.test(text[i])) i++;
+  return i;
+}
+function parseParams(paramStr) {
+  const trimmed = paramStr.trim();
+  if (!trimmed) return [];
+  const params = [];
+  let depth = 0;
+  let current = "";
+  const chunks = [];
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    if (ch === "<" || ch === "(" || ch === "[" || ch === "{") depth++;
+    else if (ch === ">" || ch === ")" || ch === "]" || ch === "}") depth = Math.max(0, depth - 1);
+    if (ch === "," && depth === 0) {
+      if (current.trim()) chunks.push(current.trim());
+      current = "";
+    } else {
+      current += ch;
+    }
+  }
+  if (current.trim()) chunks.push(current.trim());
+  for (const chunk of chunks) {
+    if (/^(&\s*('[\w]+\s+)?(mut\s+)?self|mut\s+self|self)$/.test(chunk)) {
+      params.push({ name: "self", type: chunk });
+      continue;
+    }
+    const colon = chunk.indexOf(":");
+    if (colon !== -1) {
+      const name = chunk.slice(0, colon).replace(/^mut\s+/, "").trim();
+      const type = chunk.slice(colon + 1).trim();
+      params.push({ name, type });
+    } else {
+      params.push({ name: chunk, type: "" });
+    }
+  }
+  return params;
+}
+function parseAttributesBefore(rawLines, fnLine) {
+  const attrs = [];
+  const rawAttrs = [];
+  let idx = fnLine - 2;
+  while (idx >= 0) {
+    const trimmed = rawLines[idx].trim();
+    if (!trimmed || trimmed.startsWith("///") || trimmed.startsWith("//")) {
+      idx--;
+      continue;
+    }
+    if (trimmed.startsWith("#[") && trimmed.endsWith("]")) {
+      rawAttrs.unshift(trimmed);
+      const inner = trimmed.slice(2, -1).trim();
+      attrs.unshift(inner);
+      idx--;
+      continue;
+    }
+    break;
+  }
+  return { attrs, rawAttrs };
+}
+var CLAUSE_RE = /^(requires|ensures|always|total_if|panics_only_if|ensures_panic|limited_to)(\*)?(?=\s|\{)/;
+function parseClausesFromIndex(cleaned, original, startIdx, lineStarts) {
+  const clauses = [];
+  let i = skipWs(cleaned, startIdx);
+  while (i < cleaned.length) {
+    const slice = cleaned.slice(i);
+    const m = slice.match(CLAUSE_RE);
+    if (!m) break;
+    const kind = m[1];
+    const isStarred = m[2] === "*";
+    const clauseStart = i;
+    i = skipWs(cleaned, i + m[0].length);
+    let label;
+    let isIo = false;
+    while (i < cleaned.length && cleaned[i] !== "{" && cleaned[i] !== ";") {
+      const tokenMatch = cleaned.slice(i).match(/^([a-zA-Z_][\w-]*)/);
+      if (!tokenMatch) break;
+      const tok = tokenMatch[1];
+      if (tok === "io") {
+        isIo = true;
+      } else if (!label) {
+        label = tok;
+      }
+      i = skipWs(cleaned, i + tok.length);
+    }
+    if (cleaned[i] !== "{") {
+      break;
+    }
+    const closeIdx = findMatchingBrace(cleaned, i);
+    if (closeIdx === -1) break;
+    const body = original.slice(i + 1, closeIdx).trim();
+    const raw = original.slice(clauseStart, closeIdx + 1).trim();
+    clauses.push({
+      kind,
+      label,
+      isIo,
+      isStarred,
+      body,
+      startLine: offsetToLine(clauseStart, lineStarts),
+      endLine: offsetToLine(closeIdx, lineStarts),
+      raw
+    });
+    i = skipWs(cleaned, closeIdx + 1);
+  }
+  return { clauses, nextIdx: i };
+}
+function parseGhostImports(cleaned, original, lineStarts) {
+  const results = [];
+  const re = /\bghost\s*\{/g;
+  let m;
+  while ((m = re.exec(cleaned)) !== null) {
+    const openIdx = cleaned.indexOf("{", m.index);
+    const closeIdx = findMatchingBrace(cleaned, openIdx);
+    if (closeIdx === -1) continue;
+    const raw = original.slice(m.index, closeIdx + 1).trim();
+    const inner = original.slice(openIdx + 1, closeIdx).trim();
+    results.push({
+      line: offsetToLine(m.index, lineStarts),
+      endLine: offsetToLine(closeIdx, lineStarts),
+      raw,
+      specRef: inner.replace(/\s+/g, " ")
+    });
+    re.lastIndex = closeIdx + 1;
+  }
+  return results;
+}
+function parseExternBlocks(cleaned, original, lineStarts) {
+  const blocks = [];
+  const re = /\b(?:unsafe\s+)?extern\b(?:\s+"[^"]*"|\s+[ ]+)?\s*\{/g;
+  let m;
+  while ((m = re.exec(cleaned)) !== null) {
+    const openIdx = cleaned.indexOf("{", m.index);
+    const closeIdx = findMatchingBrace(cleaned, openIdx);
+    if (closeIdx === -1) continue;
+    const headerRaw = original.slice(m.index, openIdx).trim();
+    const abiMatch = headerRaw.match(/"([^"]+)"/);
+    blocks.push({
+      startLine: offsetToLine(m.index, lineStarts),
+      endLine: offsetToLine(closeIdx, lineStarts),
+      abi: abiMatch?.[1],
+      raw: original.slice(m.index, closeIdx + 1),
+      startOffset: m.index,
+      endOffset: closeIdx
+    });
+    re.lastIndex = closeIdx + 1;
+  }
+  return blocks;
+}
+function parseUnsafeImpls(cleaned, original, lineStarts) {
+  const impls = [];
+  const re = /\bunsafe\s+impl\b/g;
+  let m;
+  while ((m = re.exec(cleaned)) !== null) {
+    const openIdx = cleaned.indexOf("{", m.index);
+    if (openIdx === -1) continue;
+    const header = original.slice(m.index, openIdx).replace(/\s+/g, " ").trim();
+    if (header.includes(";")) continue;
+    const closeIdx = findMatchingBrace(cleaned, openIdx);
+    if (closeIdx === -1) continue;
+    const forMatch = header.match(/unsafe\s+impl(?:<[^>]*>)?\s+([\w:<>]+)\s+for\s+(.+?)(?:\s+where\b.*)?$/);
+    const traitName = forMatch ? forMatch[1].trim() : header.replace(/^unsafe\s+impl\s+/, "").trim();
+    const targetType = forMatch ? forMatch[2].trim() : "";
+    const bodyRaw = original.slice(openIdx + 1, closeIdx);
+    const bodyClean = cleaned.slice(openIdx + 1, closeIdx);
+    const ghostFields = [];
+    const ghostRe = /\bghost\s+([a-zA-Z_][\w-]*)\s*=\s*\{/g;
+    let gm;
+    while ((gm = ghostRe.exec(bodyClean)) !== null) {
+      const gOpen = bodyClean.indexOf("{", gm.index);
+      const gClose = findMatchingBrace(bodyClean, gOpen);
+      if (gClose === -1) continue;
+      ghostFields.push({
+        name: gm[1],
+        line: offsetToLine(openIdx + 1 + gm.index, lineStarts),
+        body: bodyRaw.slice(gOpen + 1, gClose).trim()
+      });
+      ghostRe.lastIndex = gClose + 1;
+    }
+    impls.push({
+      line: offsetToLine(m.index, lineStarts),
+      traitName,
+      targetType,
+      ghostFields,
+      raw: original.slice(m.index, closeIdx + 1),
+      startOffset: m.index,
+      endOffset: closeIdx
+    });
+    re.lastIndex = openIdx + 1;
+  }
+  return impls;
+}
+function parseUnsafeBlocks(cleaned, original, lineStarts) {
+  const blocks = [];
+  const re = /\bunsafe\s*\{/g;
+  let m;
+  while ((m = re.exec(cleaned)) !== null) {
+    const line = offsetToLine(m.index, lineStarts);
+    const closeIdx = findMatchingBrace(cleaned, cleaned.indexOf("{", m.index));
+    const end = closeIdx !== -1 ? closeIdx + 1 : Math.min(original.length, m.index + 80);
+    const snippet = original.slice(m.index, end).replace(/\s+/g, " ").trim().slice(0, 120);
+    blocks.push({ line, snippet });
+  }
+  return blocks;
+}
+function parseSource(filename, source) {
+  const kind = detectFileKind(filename);
+  const lines = source.split(/\r?\n/);
+  if (kind !== "rattle") {
+    return {
+      filename,
+      kind,
+      source,
+      lines,
+      crateAttributes: [],
+      hasCrateTotal: false,
+      hasCrateNeverPanics: false,
+      hasDialectRust: false,
+      ghostImports: [],
+      externBlocks: [],
+      unsafeImpls: [],
+      unsafeBlocks: [],
+      functions: []
+    };
+  }
+  const cleaned = stripRustCommentsAndStrings(source);
+  const lineStarts = buildLineStarts(source);
+  const crateAttributes = [];
+  const innerAttrRe = /#!\[([^\]]+)\]/g;
+  let am;
+  while ((am = innerAttrRe.exec(cleaned)) !== null) {
+    const rawAttr = source.slice(am.index, am.index + am[0].length);
+    const inner = source.slice(am.index + 3, am.index + am[0].length - 1).trim();
+    const argMatch = inner.match(/^([a-zA-Z_][\w]*)\s*(?:\(([^)]*)\))?$/);
+    crateAttributes.push({
+      name: argMatch ? argMatch[1] : inner,
+      arg: argMatch?.[2]?.trim(),
+      line: offsetToLine(am.index, lineStarts),
+      raw: rawAttr
+    });
+  }
+  const hasCrateTotal = crateAttributes.some((a) => a.name === "total");
+  const hasCrateNeverPanics = crateAttributes.some((a) => a.name === "never_panics");
+  const hasDialectRust = crateAttributes.some(
+    (a) => a.name === "dialect" && (a.arg ?? "").trim() === "Rust"
+  );
+  const ghostImports = parseGhostImports(cleaned, source, lineStarts);
+  const externBlocksWithOffsets = parseExternBlocks(cleaned, source, lineStarts);
+  const unsafeImplsWithOffsets = parseUnsafeImpls(cleaned, source, lineStarts);
+  const unsafeBlocks = parseUnsafeBlocks(cleaned, source, lineStarts);
+  const functions = [];
+  const fnRe = /(?:^|[^\w])((?:pub(?:\([^)]*\))?\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?(?:extern(?:\s+"[^"]*")?\s+)?fn\s+([a-zA-Z_][\w]*))/g;
+  let fm;
+  while ((fm = fnRe.exec(cleaned)) !== null) {
+    const matchStr = fm[1];
+    const fnStartOffset = fm.index + fm[0].indexOf(matchStr);
+    const name = fm[2];
+    const fnLine = offsetToLine(fnStartOffset, lineStarts);
+    let idx = fnStartOffset + matchStr.length;
+    idx = skipWs(cleaned, idx);
+    let genericBounds = "";
+    if (cleaned[idx] === "<") {
+      let depth = 0;
+      const gStart = idx;
+      while (idx < cleaned.length) {
+        if (cleaned[idx] === "<") depth++;
+        else if (cleaned[idx] === ">") {
+          depth--;
+          if (depth === 0) {
+            idx++;
+            break;
+          }
+        }
+        idx++;
+      }
+      genericBounds = source.slice(gStart, idx).trim();
+      idx = skipWs(cleaned, idx);
+    }
+    if (cleaned[idx] !== "(") continue;
+    const parenClose = findMatchingParen(cleaned, idx);
+    if (parenClose === -1) continue;
+    const paramRaw = source.slice(idx + 1, parenClose);
+    const params = parseParams(paramRaw);
+    idx = skipWs(cleaned, parenClose + 1);
+    let returnType = "()";
+    if (cleaned.startsWith("->", idx)) {
+      const retStart = idx + 2;
+      let cursor = skipWs(cleaned, retStart);
+      let angle = 0;
+      let paren = 0;
+      let bracket = 0;
+      while (cursor < cleaned.length) {
+        const ch = cleaned[cursor];
+        if (ch === "<") angle++;
+        else if (ch === ">") angle = Math.max(0, angle - 1);
+        else if (ch === "(") paren++;
+        else if (ch === ")") paren = Math.max(0, paren - 1);
+        else if (ch === "[") bracket++;
+        else if (ch === "]") bracket = Math.max(0, bracket - 1);
+        else if (angle === 0 && paren === 0 && bracket === 0) {
+          if (ch === "{" || ch === ";") break;
+          const rest = cleaned.slice(cursor);
+          if (/^(?:where|requires|ensures|always|total_if|panics_only_if|ensures_panic|limited_to)\b/.test(rest)) {
+            break;
+          }
+        }
+        cursor++;
+      }
+      returnType = source.slice(retStart, cursor).trim();
+      idx = skipWs(cleaned, cursor);
+    }
+    if (/^where\b/.test(cleaned.slice(idx))) {
+      let cursor = idx + 5;
+      while (cursor < cleaned.length) {
+        const ch = cleaned[cursor];
+        if (ch === "{" || ch === ";") break;
+        const rest = cleaned.slice(cursor);
+        if (/^(?:requires|ensures|always|total_if|panics_only_if|ensures_panic|limited_to)\b/.test(rest)) {
+          break;
+        }
+        cursor++;
+      }
+      genericBounds = `${genericBounds} ${source.slice(idx, cursor).trim()}`.trim();
+      idx = skipWs(cleaned, cursor);
+    }
+    const signatureLineEnd = offsetToLine(idx, lineStarts);
+    const signatureRaw = source.slice(fnStartOffset, idx).trim();
+    const { clauses, nextIdx } = parseClausesFromIndex(cleaned, source, idx, lineStarts);
+    const afterClauses = skipWs(cleaned, nextIdx);
+    let bodyStartLine;
+    let bodyEndLine;
+    let bodyRaw = "";
+    let inTraitDecl = false;
+    if (cleaned[afterClauses] === "{") {
+      const bodyClose = findMatchingBrace(cleaned, afterClauses);
+      bodyStartLine = offsetToLine(afterClauses, lineStarts);
+      if (bodyClose !== -1) {
+        bodyEndLine = offsetToLine(bodyClose, lineStarts);
+        bodyRaw = source.slice(afterClauses, bodyClose + 1);
+      } else {
+        bodyEndLine = lines.length;
+        bodyRaw = source.slice(afterClauses);
+      }
+    } else if (cleaned[afterClauses] === ";") {
+      inTraitDecl = true;
+    }
+    const { attrs } = parseAttributesBefore(lines, fnLine);
+    const inExternBlock = externBlocksWithOffsets.some(
+      (blk) => fnStartOffset > blk.startOffset && fnStartOffset < blk.endOffset
+    );
+    const hasTotalAttr = attrs.some((a) => a === "total");
+    const hasNeverPanicsAttr = attrs.some((a) => a === "never_panics");
+    const hasPartial = attrs.some((a) => a === "partial");
+    const hasUnconfined = attrs.some((a) => a === "unconfined");
+    const isConst = /\bconst\s+/.test(matchStr);
+    const isAsync = /\basync\s+/.test(matchStr);
+    const isUnsafe = /\bunsafe\s+/.test(matchStr);
+    const isExtern = /\bextern\b/.test(matchStr);
+    const visMatch = matchStr.match(/^(pub(?:\([^)]*\))?)/);
+    const effectiveTotal = (hasCrateTotal || hasTotalAttr) && !hasPartial;
+    const effectiveNeverPanics = (hasCrateNeverPanics || hasNeverPanicsAttr) && !hasPartial;
+    const hasAlwaysIo = clauses.some((c) => c.kind === "always" && c.isIo);
+    functions.push({
+      name,
+      line: fnLine,
+      signatureLineEnd,
+      bodyStartLine,
+      bodyEndLine,
+      visibility: visMatch ? visMatch[1] : "private",
+      isConst,
+      isAsync,
+      isUnsafe,
+      isExtern,
+      isMain: name === "main",
+      inExternBlock,
+      inTraitDecl,
+      attributes: attrs,
+      params,
+      returnType,
+      clauses,
+      effectiveTotal,
+      effectiveNeverPanics,
+      hasAlwaysIo,
+      hasUnconfined,
+      hasPartial,
+      signatureRaw,
+      bodyRaw,
+      genericBounds
+    });
+  }
+  return {
+    filename,
+    kind,
+    source,
+    lines,
+    crateAttributes,
+    hasCrateTotal,
+    hasCrateNeverPanics,
+    hasDialectRust,
+    ghostImports,
+    externBlocks: externBlocksWithOffsets.map(({ startOffset: _, endOffset: __, ...rest }) => rest),
+    unsafeImpls: unsafeImplsWithOffsets.map(({ startOffset: _, endOffset: __, ...rest }) => rest),
+    unsafeBlocks,
+    functions
+  };
+}
+
+// src/core/analyzer.ts
+var OPAQUE_TYPE_RE = /\b(Cell|RefCell|OnceCell|Mutex|RwLock|OnceLock|LazyCell|LazyLock|TakeOnce|Atomic(?:Bool|I8|I16|I32|I64|I128|Isize|U8|U16|U32|U64|U128|Usize|Ptr)|Weak|MaybeUninit|Waker)\b/;
+function excerptLine(lines, line) {
+  return (lines[line - 1] ?? "").trim().slice(0, 140);
+}
+function makeScore(findings) {
+  let criticalPenalty = 0;
+  let highPenalty = 0;
+  let mediumPenalty = 0;
+  for (const f of findings) {
+    if (f.severity === "critical") criticalPenalty += 28;
+    else if (f.severity === "high") highPenalty += 14;
+    else mediumPenalty += 5;
+  }
+  criticalPenalty = Math.min(60, criticalPenalty);
+  highPenalty = Math.min(40, highPenalty);
+  mediumPenalty = Math.min(25, mediumPenalty);
+  const score = Math.max(0, 100 - criticalPenalty - highPenalty - mediumPenalty);
+  const grade = score >= 90 ? "A" : score >= 75 ? "B" : score >= 55 ? "C" : "D";
+  return { score, grade };
+}
+function analyzeBazel(file, push) {
+  const { lines } = file;
+  lines.forEach((rawLine, idx) => {
+    const lineNo = idx + 1;
+    const trimmed = rawLine.trim();
+    const isComment = trimmed.startsWith("#");
+    if (!isComment && /\bproved\s*=\s*False\b/.test(rawLine)) {
+      push({
+        ruleId: "RT-002",
+        severity: "critical",
+        title: "proved = False disables all Rattle guarantees",
+        line: lineNo,
+        endLine: lineNo,
+        excerpt: excerptLine(lines, lineNo),
+        threatModelRef: "THREAT_MODEL_DETAILS.md#what-a-proved-build-guarantees",
+        whyItMatters: "A build with proved = False guarantees nothing \u2014 even safe code can corrupt memory (e.g., closure/impl Trait lifetime escape).",
+        remediation: "Remove proved = False and fix proofs so the crate builds under a verified verdict target."
+      });
+    }
+    if (!isComment && /\bunproved\s*=\s*\[/.test(rawLine)) {
+      push({
+        ruleId: "RT-002",
+        severity: "critical",
+        title: "unproved = [...] excludes modules from proof checking",
+        line: lineNo,
+        endLine: lineNo,
+        excerpt: excerptLine(lines, lineNo),
+        threatModelRef: "THREAT_MODEL.md#known-holes",
+        whyItMatters: "Unproved modules can satisfy false contracts while the surrounding library still builds.",
+        remediation: "Remove unproved entries before relying on any downstream contract guarantee."
+      });
+    }
+    if (!isComment && /\brattle_join\s*\(/.test(rawLine)) {
+      push({
+        ruleId: "RT-002",
+        severity: "critical",
+        title: "rattle_join skips proof verification entirely",
+        line: lineNo,
+        endLine: lineNo,
+        excerpt: excerptLine(lines, lineNo),
+        threatModelRef: "THREAT_MODEL_DETAILS.md#what-a-proved-build-guarantees",
+        whyItMatters: "rattle_join always produces an unproved build and checks no proofs, even without proved = False.",
+        remediation: "Keep the verified core separate from joined foreign binaries and audit NAME.verdict.axioms."
+      });
+    }
+    if (/--unproved\b/.test(rawLine)) {
+      push({
+        ruleId: "RT-002",
+        severity: isComment ? "medium" : "critical",
+        title: isComment ? "Reference to --unproved flag in build file" : "--unproved bypasses verdict proof checks",
+        line: lineNo,
+        endLine: lineNo,
+        excerpt: excerptLine(lines, lineNo),
+        threatModelRef: "THREAT_MODEL_DETAILS.md#what-a-proved-build-guarantees",
+        whyItMatters: "Executables built with --unproved carry no memory safety or contract guarantees.",
+        remediation: "Ensure CI builds release binaries strictly via verdict targets without --unproved."
+      });
+    }
+    if (/checked\s*=\s*take\b/.test(rawLine)) {
+      push({
+        ruleId: "RT-002",
+        severity: isComment ? "medium" : "critical",
+        title: "Prechecked proofs (--define checked=take) expand trusted base",
+        line: lineNo,
+        endLine: lineNo,
+        excerpt: excerptLine(lines, lineNo),
+        threatModelRef: "THREAT_MODEL_DETAILS.md#what-is-trusted",
+        whyItMatters: "With checked=take, Rattle trusts whatever produced the prechecked proof files without re-checking them.",
+        remediation: "Verify proofs from scratch in CI when auditing untrusted commits or PRs."
+      });
+    }
+    if (!isComment && /\brattle_logic\s*\(/.test(rawLine)) {
+      push({
+        ruleId: "RT-011",
+        severity: "medium",
+        title: "rattle_logic defines the trusted logic libraries",
+        line: lineNo,
+        endLine: lineNo,
+        excerpt: excerptLine(lines, lineNo),
+        threatModelRef: "THREAT_MODEL.md#known-holes",
+        whyItMatters: "Reordering or swapping libraries inside rattle_logic can shift custom axiom resolution and invalidate assumptions.",
+        remediation: "Keep logic library ordering identical everywhere and review every non-stdlib entry."
+      });
+    }
+  });
+}
+function analyzeAntt(file, push) {
+  const { lines } = file;
+  lines.forEach((rawLine, idx) => {
+    const lineNo = idx + 1;
+    const trimmed = rawLine.trim();
+    if (trimmed.startsWith("--")) return;
+    if (/\b(axiom|postulate)\b/.test(rawLine)) {
+      push({
+        ruleId: "RT-011",
+        severity: "high",
+        title: "Custom AnTT axiom / postulate declared",
+        line: lineNo,
+        endLine: lineNo,
+        excerpt: excerptLine(lines, lineNo),
+        threatModelRef: "THREAT_MODEL.md#known-holes",
+        whyItMatters: "A false or under-specified AnTT axiom lets any contract pass verification.",
+        remediation: "Write every implicit argument and type explicitly, and confirm consistency with AnTT."
+      });
+    }
+    if (/\b(hole|sorry)\b/.test(rawLine)) {
+      push({
+        ruleId: "RT-002",
+        severity: "critical",
+        title: "Proof hole placeholder detected in .antt file",
+        line: lineNo,
+        endLine: lineNo,
+        excerpt: excerptLine(lines, lineNo),
+        threatModelRef: "THREAT_MODEL.md#threat-model",
+        whyItMatters: "Incomplete proofs are not admissible in a verified Rattle verdict.",
+        remediation: "Replace holes with checked proof terms before merging."
+      });
+    }
+    if (/\b(unfold|search)\b/.test(rawLine)) {
+      push({
+        ruleId: "RT-011",
+        severity: "medium",
+        title: "Tactic or unfold inside spec/proof definition",
+        line: lineNo,
+        endLine: lineNo,
+        excerpt: excerptLine(lines, lineNo),
+        threatModelRef: "THREAT_MODEL_DETAILS.md#contracts-that-mislead",
+        whyItMatters: "A tactic like `search` or `unfold` can pick a different definition depending on build order.",
+        remediation: "Inline explicit definitions in specs/ so printed types match intended semantics."
+      });
+    }
+    if (/\bunrestricted\b/.test(rawLine)) {
+      push({
+        ruleId: "RT-010",
+        severity: "high",
+        title: "Allows.antt grants unrestricted IO / exit permission",
+        line: lineNo,
+        endLine: lineNo,
+        excerpt: excerptLine(lines, lineNo),
+        threatModelRef: "THREAT_MODEL_DETAILS.md#what-the-compilers-own-proofs-say",
+        whyItMatters: "Functions marked unrestricted may perform arbitrary IO or exit the process.",
+        remediation: "Restrict callers to explicit syscall allowlists unless spawning threads or calling foreign code."
+      });
+    }
+  });
+}
+function analyzeRattle(file, push) {
+  const { lines } = file;
+  for (const attr of file.crateAttributes) {
+    if (attr.name === "dialect" && (attr.arg ?? "").trim() === "Rust") {
+      push({
+        ruleId: "RT-011",
+        severity: "medium",
+        title: "#![dialect(Rust)] defaults to unrestricted IO and panics",
+        line: attr.line,
+        endLine: attr.line,
+        excerpt: excerptLine(lines, attr.line),
+        threatModelRef: "THREAT_MODEL_DETAILS.md#some-claims-cover-less-than-they-seem-to",
+        whyItMatters: "Under the Rust dialect, main allows IO, panics, and non-termination unless explicitly constrained with contracts.",
+        remediation: "Add #![total] / #![never_panics] or an explicit limited_to / always io contract on main."
+      });
+    }
+  }
+  for (const g of file.ghostImports) {
+    push({
+      ruleId: "RT-011",
+      severity: "medium",
+      title: "ghost spec import requires human review",
+      line: g.line,
+      endLine: g.endLine,
+      excerpt: excerptLine(lines, g.line),
+      threatModelRef: "THREAT_MODEL.md#threat-model",
+      whyItMatters: "Imported specs or lemmas define the vocabulary used in contracts; an adversarial definition can weaken or flip claims.",
+      remediation: "Audit the referenced module in specs/ or lemmas/ alongside every contract citing it."
+    });
+  }
+  for (const blk of file.externBlocks) {
+    push({
+      ruleId: "RT-001",
+      severity: "critical",
+      title: `Foreign extern${blk.abi ? ` "${blk.abi}"` : ""} block introduces unchecked axioms`,
+      line: blk.startLine,
+      endLine: blk.endLine,
+      excerpt: excerptLine(lines, blk.startLine),
+      threatModelRef: "THREAT_MODEL.md#with-foreign-code",
+      whyItMatters: "Each foreign function contract becomes an unproved axiom; one false axiom voids all guarantees including memory safety, and drops verification to MIR only.",
+      remediation: "Inspect NAME.verdict.axioms after rebuilding. Pass &mut or use requires*/ensures* for raw pointers."
+    });
+  }
+  for (const impl of file.unsafeImpls) {
+    const isModelOrOwns = /\b(Owns|Model)\b/.test(impl.traitName);
+    push({
+      ruleId: "RT-003",
+      severity: isModelOrOwns ? "high" : "medium",
+      title: isModelOrOwns ? `unsafe impl ${impl.traitName} defines a global representation model` : `unsafe impl ${impl.traitName} asserts manual trait soundness`,
+      line: impl.line,
+      endLine: impl.line,
+      excerpt: excerptLine(lines, impl.line),
+      threatModelRef: "THREAT_MODEL_DETAILS.md#contracts-that-mislead",
+      whyItMatters: isModelOrOwns ? "An impl Model or impl Owns applies globally to every instance of the type regardless of extra bounds, and field ordering is positional." : "Manual unsafe trait impls expand the trust boundary beyond automatic checking.",
+      remediation: isModelOrOwns ? "Verify ghost Value, decode, agrees, and definition match field order after every struct edit." : "Confirm thread-safety/aliasing invariants hold for all generic parameters T.",
+      symbol: impl.targetType || impl.traitName
+    });
+  }
+  for (const ub of file.unsafeBlocks) {
+    push({
+      ruleId: "RT-003",
+      severity: "medium",
+      title: "unsafe block requires contract-level soundness review",
+      line: ub.line,
+      endLine: ub.line,
+      excerpt: excerptLine(lines, ub.line),
+      threatModelRef: "THREAT_MODEL_DETAILS.md#what-a-proved-build-guarantees",
+      whyItMatters: "Heap safety inside unsafe blocks relies on the contracts of core/alloc/std and manual pointer arithmetic.",
+      remediation: "Ensure pointer preconditions (bounds, initialization, alignment) are captured in enclosing requires/ensures."
+    });
+  }
+  const cleanedLines = stripRustCommentsAndStrings(file.source).split(/\r?\n/);
+  cleanedLines.forEach((cleanLine, idx) => {
+    const lineNo = idx + 1;
+    if (!cleanLine.trim()) return;
+    if (/\bfrom_elem\s*\([^)]*,\s*!0\s*\)|\bfrom_elem\s*\([^)]*,\s*usize::MAX\s*\)/.test(cleanLine)) {
+      push({
+        ruleId: "RT-005",
+        severity: "critical",
+        title: "from_elem(..., !0) forces guaranteed OOM abort",
+        line: lineNo,
+        endLine: lineNo,
+        excerpt: excerptLine(lines, lineNo),
+        threatModelRef: "THREAT_MODEL_DETAILS.md#what-a-proved-build-guarantees",
+        whyItMatters: "Allocating !0 bytes always runs out of memory and aborts, vacuously satisfying any ensures clause \u2014 even #[total].",
+        remediation: "Remove impossible allocations and execute the verified binary to confirm forward progress."
+      });
+    }
+    if (/\b(?:std::alloc::)?out_of_memory\s*\(/.test(cleanLine)) {
+      push({
+        ruleId: "RT-005",
+        severity: "critical",
+        title: "Direct out_of_memory() call trivially satisfies any contract",
+        line: lineNo,
+        endLine: lineNo,
+        excerpt: excerptLine(lines, lineNo),
+        threatModelRef: "THREAT_MODEL_DETAILS.md#what-a-proved-build-guarantees",
+        whyItMatters: "An unconditional OOM abort meets every postcondition without computing a result.",
+        remediation: "Replace with real logic or handle allocation failure explicitly via fallible APIs."
+      });
+    }
+    if (/\bspec\b.*requires\s+run\s+ensures\b/.test(cleanLine)) {
+      push({
+        ruleId: "RT-010",
+        severity: "high",
+        title: "`spec ... requires run ensures` silently drops crate #![total]/#![never_panics]",
+        line: lineNo,
+        endLine: lineNo,
+        excerpt: excerptLine(lines, lineNo),
+        threatModelRef: "THREAT_MODEL_DETAILS.md#contracts-that-mislead",
+        whyItMatters: "A spec ending in `requires run ensures` replaces crate-level #![total] or #![never_panics] with no #[partial] marker required.",
+        remediation: "Add explicit #[total] / #[never_panics] or inspect whether partial execution is intentional."
+      });
+    }
+    if (/\bprove!\s*\(/.test(cleanLine)) {
+      push({
+        ruleId: "RT-012",
+        severity: "medium",
+        title: "prove!() is only a prover hint, not part of the theorem",
+        line: lineNo,
+        endLine: lineNo,
+        excerpt: excerptLine(lines, lineNo),
+        threatModelRef: "THREAT_MODEL_DETAILS.md#what-isnt-claimed",
+        whyItMatters: "Only the untrusted proof generator turns prove! into goals; reviewers must never rely on prove! text as a guarantee.",
+        remediation: "State any security or correctness invariant in a real requires/ensures/always contract."
+      });
+    }
+  });
+  for (const fn of file.functions) {
+    if (fn.isExtern && !fn.inExternBlock) {
+      push({
+        ruleId: "RT-001",
+        severity: "critical",
+        title: `extern fn ${fn.name} relies on an unchecked foreign axiom`,
+        line: fn.line,
+        endLine: fn.signatureLineEnd,
+        excerpt: excerptLine(lines, fn.line),
+        threatModelRef: "THREAT_MODEL.md#with-foreign-code",
+        whyItMatters: "Contracts on foreign functions are assumed rather than proved, and drop verification down to MIR.",
+        remediation: "Audit the generated axiom in NAME.verdict.axioms after rebuilding.",
+        symbol: fn.name
+      });
+    }
+    if (fn.inExternBlock && !fn.isUnsafe && fn.clauses.length === 0) {
+      push({
+        ruleId: "RT-001",
+        severity: "high",
+        title: `Safe extern fn ${fn.name} has no clauses (assumes safety & no exit)`,
+        line: fn.line,
+        endLine: fn.signatureLineEnd,
+        excerpt: excerptLine(lines, fn.line),
+        threatModelRef: "THREAT_MODEL_DETAILS.md#with-foreign-code",
+        whyItMatters: "A foreign function with no clauses is still assumed safe on any arguments, returning valid types, and not exiting.",
+        remediation: "Add explicit requires*/ensures* clauses or mark #[unconfined] if it may exit.",
+        symbol: fn.name
+      });
+    }
+    if (fn.isUnsafe && !fn.inExternBlock) {
+      push({
+        ruleId: "RT-003",
+        severity: "high",
+        title: `unsafe fn ${fn.name} exposes a manual safety precondition`,
+        line: fn.line,
+        endLine: fn.signatureLineEnd,
+        excerpt: excerptLine(lines, fn.line),
+        threatModelRef: "THREAT_MODEL_DETAILS.md#what-a-proved-build-guarantees",
+        whyItMatters: "Unsafe functions depend on caller discipline or explicit requires clauses to prevent UB.",
+        remediation: "Document safety obligations in Rattle requires clauses.",
+        symbol: fn.name
+      });
+    }
+    if (!fn.isMain && fn.clauses.some((c) => c.isIo) && !fn.hasAlwaysIo) {
+      const firstIo = fn.clauses.find((c) => c.isIo);
+      push({
+        ruleId: "RT-006",
+        severity: "high",
+        title: `${fn.name}: requires/ensures io without always io permits arbitrary IO`,
+        line: firstIo.startLine,
+        endLine: firstIo.endLine,
+        excerpt: excerptLine(lines, firstIo.startLine),
+        threatModelRef: "THREAT_MODEL_DETAILS.md#some-claims-cover-less-than-they-seem-to",
+        whyItMatters: "Outside main, omitting `always io` lets a function perform arbitrary IO even if its postcondition looks restrictive.",
+        remediation: "Add an explicit `always io { ... }` clause specifying allowed calls across every step.",
+        symbol: fn.name
+      });
+    }
+    if (fn.isConst && fn.clauses.some((c) => c.kind === "requires")) {
+      const req = fn.clauses.find((c) => c.kind === "requires");
+      push({
+        ruleId: "RT-007",
+        severity: "high",
+        title: `const fn ${fn.name}: requires does not bind constant callers`,
+        line: req.startLine,
+        endLine: req.endLine,
+        excerpt: excerptLine(lines, req.startLine),
+        threatModelRef: "THREAT_MODEL_DETAILS.md#some-claims-cover-less-than-they-seem-to",
+        whyItMatters: "A const fn precondition does not constrain constant evaluations that invoke it, and constants can call unproved functions.",
+        remediation: "Validate invariants on the final constant value or avoid relying on const fn requires for soundness.",
+        symbol: fn.name
+      });
+    }
+    if (fn.hasUnconfined) {
+      push({
+        ruleId: "RT-010",
+        severity: "high",
+        title: `#[unconfined] on ${fn.name} allows exit / unconfined effects`,
+        line: fn.line,
+        endLine: fn.signatureLineEnd,
+        excerpt: excerptLine(lines, fn.line),
+        threatModelRef: "THREAT_MODEL_DETAILS.md#what-a-proved-build-guarantees",
+        whyItMatters: "#[unconfined] relaxes the default assumption that foreign or restricted code does not terminate the process.",
+        remediation: "Confirm exit behavior is accounted for in callers and main\u2019s IO contract.",
+        symbol: fn.name
+      });
+    }
+    if (fn.isMain && !fn.hasAlwaysIo && !fn.clauses.some((c) => c.kind === "limited_to")) {
+      push({
+        ruleId: "RT-012",
+        severity: "medium",
+        title: "main() has no always io or limited_to restriction",
+        line: fn.line,
+        endLine: fn.signatureLineEnd,
+        excerpt: excerptLine(lines, fn.line),
+        threatModelRef: "THREAT_MODEL_DETAILS.md#what-a-proved-build-guarantees",
+        whyItMatters: "Without an IO limit on main, callees with empty contracts may still perform IO or exit.",
+        remediation: "Attach `always io { ... }` or `limited_to { ... }` on main.",
+        symbol: "main"
+      });
+    }
+    const opaqueParams = fn.params.filter((p) => OPAQUE_TYPE_RE.test(p.type)).map((p) => ({ name: p.name, type: p.type }));
+    for (const clause of fn.clauses) {
+      const body = clause.body;
+      const upperCtorMatch = body.match(/\b(Some|Ok)\s+([A-Z][A-Z0-9_]{2,})\b/);
+      if (upperCtorMatch) {
+        push({
+          ruleId: "RT-004",
+          severity: "high",
+          title: `Pattern \`${upperCtorMatch[0]}\` binds a fresh variable (matches any ${upperCtorMatch[1]})`,
+          line: clause.startLine,
+          endLine: clause.endLine,
+          excerpt: excerptLine(lines, clause.startLine),
+          threatModelRef: "THREAT_MODEL_DETAILS.md#contracts-that-mislead",
+          whyItMatters: "In Rattle/AnTT clauses, a constant name inside a pattern binds a brand-new variable instead of comparing against the constant.",
+          remediation: `Rewrite using equality, e.g. \`result \u2261 ${upperCtorMatch[1]} types.${upperCtorMatch[2]}\`.`,
+          symbol: fn.name
+        });
+      }
+      const enumPathMatch = body.match(/\b(Some|Ok|Err)\s+([A-Z]\w*::[A-Z]\w*)\b/);
+      if (enumPathMatch) {
+        push({
+          ruleId: "RT-004",
+          severity: "high",
+          title: `Variant path \`${enumPathMatch[0]}\` may bind a variable instead of matching`,
+          line: clause.startLine,
+          endLine: clause.endLine,
+          excerpt: excerptLine(lines, clause.startLine),
+          threatModelRef: "THREAT_MODEL_DETAILS.md#contracts-that-mislead",
+          whyItMatters: "A variant name inside a pattern binds a variable whenever the scrutinized value is a reference, wrapper, cell, or type parameter.",
+          remediation: "Match into a variable and compare with `\u2261` against the explicit enum value.",
+          symbol: fn.name
+        });
+      }
+      const typedLitMatch = body.match(/\b(Some|Ok|Err)\s+(-?\d+[ui](?:8|16|32|64|128|size)|-\d+|'[^']')\b/);
+      if (typedLitMatch) {
+        push({
+          ruleId: "RT-004",
+          severity: "high",
+          title: `Literal \`${typedLitMatch[0]}\` in pattern matches any ${typedLitMatch[1]}`,
+          line: clause.startLine,
+          endLine: clause.endLine,
+          excerpt: excerptLine(lines, clause.startLine),
+          threatModelRef: "THREAT_MODEL_DETAILS.md#contracts-that-mislead",
+          whyItMatters: "A literal with a suffix, sign, or quotes inside a pattern binds a variable silently in AnTT.",
+          remediation: `Use an explicit equality check against the value instead of \`${typedLitMatch[0]}\`.`,
+          symbol: fn.name
+        });
+      }
+      const unspacedOpMatch = body.match(/\b([a-zA-Z_][\w]*)(∷\[\]|\+\d+)(?=\s|$|[),;}\]])/);
+      if (unspacedOpMatch) {
+        push({
+          ruleId: "RT-004",
+          severity: "high",
+          title: `Unspaced operator \`${unspacedOpMatch[0]}\` parses as a single identifier`,
+          line: clause.startLine,
+          endLine: clause.endLine,
+          excerpt: excerptLine(lines, clause.startLine),
+          threatModelRef: "THREAT_MODEL_DETAILS.md#contracts-that-mislead",
+          whyItMatters: "In AnTT patterns, operators without surrounding spaces merge into a single variable name that matches any value.",
+          remediation: "Add explicit spaces around operators in patterns and expressions.",
+          symbol: fn.name
+        });
+      }
+      if (/[≡]|==/.test(body) && opaqueParams.length > 0) {
+        const hitParam = opaqueParams.find(
+          (p) => new RegExp(`\\b${p.name}\\b`).test(body)
+        );
+        if (hitParam) {
+          push({
+            ruleId: "RT-008",
+            severity: "high",
+            title: `Equality on opaque type (${hitParam.name}: ${hitParam.type}) says nothing about contents`,
+            line: clause.startLine,
+            endLine: clause.endLine,
+            excerpt: excerptLine(lines, clause.startLine),
+            threatModelRef: "THREAT_MODEL_DETAILS.md#equality-can-say-less-than-it-does-in-code",
+            whyItMatters: "Clauses see nothing inside Cell, RefCell, Mutex, RwLock, Atomic*, Weak, MaybeUninit, or Waker \u2014 two distinct values compare equal.",
+            remediation: "State contracts on concrete snapshots or owned values outside interior-mutability wrappers.",
+            symbol: fn.name
+          });
+        }
+      }
+      if (clause.kind === "requires" && /\.new\b/.test(body)) {
+        push({
+          ruleId: "RT-008",
+          severity: "high",
+          title: "Reference `.new` inside requires clause can make contract empty",
+          line: clause.startLine,
+          endLine: clause.endLine,
+          excerpt: excerptLine(lines, clause.startLine),
+          threatModelRef: "THREAT_MODEL_DETAILS.md#contracts-that-mislead",
+          whyItMatters: "Referencing a mutable borrow\u2019s `.new` (value when the borrow ends) inside a precondition can render the contract vacuous.",
+          remediation: "Restrict `.new` references to `ensures` clauses and avoid wrapping `(x).new` tricks.",
+          symbol: fn.name
+        });
+      }
+      if (/\bbytes_(in|out)\b/.test(body)) {
+        push({
+          ruleId: "RT-009",
+          severity: "high",
+          title: "bytes_in / bytes_out misses pwrite64 and reopened descriptors",
+          line: clause.startLine,
+          endLine: clause.endLine,
+          excerpt: excerptLine(lines, clause.startLine),
+          threatModelRef: "THREAT_MODEL_DETAILS.md#some-claims-cover-less-than-they-seem-to",
+          whyItMatters: "A program can bypass bytes_in/bytes_out limits using syscalls like pwrite64 or by reopening a descriptor.",
+          remediation: "Use `Transfers` in IO specifications or explicitly disallow every unlisted syscall.",
+          symbol: fn.name
+        });
+      }
+      if (clause.kind === "total_if" || clause.kind === "panics_only_if") {
+        push({
+          ruleId: "RT-012",
+          severity: "medium",
+          title: `${fn.name}: conditional ${clause.kind} depends on caller/trait bounds`,
+          line: clause.startLine,
+          endLine: clause.endLine,
+          excerpt: excerptLine(lines, clause.startLine),
+          threatModelRef: "THREAT_MODEL_DETAILS.md#some-claims-cover-less-than-they-seem-to",
+          whyItMatters: `Termination/panic freedom of ${fn.name} is conditional on its generic parameter's ${clause.kind} clause.`,
+          remediation: "Confirm concrete instantiations satisfy total/never-panic bounds where required.",
+          symbol: fn.name
+        });
+      }
+    }
+  }
+}
+function auditFile(filename, source) {
+  const file = parseSource(filename, source);
+  const findings = [];
+  let seq = 1;
+  const push = (entry) => {
+    findings.push({ id: `F-${seq++}`, ...entry });
+  };
+  if (file.kind === "bazel") {
+    analyzeBazel(file, push);
+  } else if (file.kind === "antt") {
+    analyzeAntt(file, push);
+  } else {
+    analyzeRattle(file, push);
+  }
+  const sevOrder = { critical: 0, high: 1, medium: 2 };
+  findings.sort((a, b) => sevOrder[a.severity] - sevOrder[b.severity] || a.line - b.line);
+  const contracts = file.functions.map(humanizeFunction);
+  const { score, grade } = makeScore(findings);
+  const metrics = {
+    score,
+    grade,
+    critical: findings.filter((f) => f.severity === "critical").length,
+    high: findings.filter((f) => f.severity === "high").length,
+    medium: findings.filter((f) => f.severity === "medium").length,
+    totalFindings: findings.length,
+    functionCount: file.functions.length,
+    contractClauseCount: file.functions.reduce((acc, f) => acc + f.clauses.length, 0),
+    ghostImportCount: file.ghostImports.length,
+    unsafeCount: file.unsafeImpls.length + file.unsafeBlocks.length,
+    externCount: file.externBlocks.length + file.functions.filter((f) => f.isExtern && !f.inExternBlock).length
+  };
+  const generatedAt = (/* @__PURE__ */ new Date()).toISOString();
+  const baseResult = {
+    file,
+    findings,
+    contracts,
+    metrics,
+    markdown: "",
+    generatedAt
+  };
+  baseResult.markdown = buildMarkdownReport(baseResult);
+  return baseResult;
+}
+function auditFiles(entries) {
+  const files = entries.map((e) => auditFile(e.filename, e.source));
+  const allFindings = files.flatMap((f) => f.findings);
+  const { score, grade } = makeScore(allFindings);
+  const repoResult = {
+    files,
+    score,
+    grade,
+    critical: allFindings.filter((f) => f.severity === "critical").length,
+    high: allFindings.filter((f) => f.severity === "high").length,
+    medium: allFindings.filter((f) => f.severity === "medium").length,
+    totalFindings: allFindings.length,
+    markdown: ""
+  };
+  repoResult.markdown = buildRepoMarkdownReport(repoResult);
+  return repoResult;
+}
+
+// src/cli.ts
+var VERSION = "0.1.0";
+var IGNORE_DIRS = /* @__PURE__ */ new Set([
+  ".git",
+  "node_modules",
+  "target",
+  "dist",
+  "coverage",
+  ".cache"
+]);
+function shouldIgnoreDir(name) {
+  return IGNORE_DIRS.has(name) || name.startsWith("bazel-");
+}
+function isTargetFile(name) {
+  const lower = name.toLowerCase();
+  return lower.endsWith(".rt") || lower.endsWith(".rs") || lower.endsWith(".antt") || lower.endsWith(".bzl") || lower === "build" || lower === "build.bazel";
+}
+function collectFiles(targetPath, root, out) {
+  const st = statSync(targetPath);
+  if (st.isFile()) {
+    const source = readFileSync(targetPath, "utf8");
+    const rel = relative(root, targetPath) || targetPath.split("/").pop() || targetPath;
+    out.push({ filename: rel, source });
+    return;
+  }
+  if (st.isDirectory()) {
+    const entries = readdirSync(targetPath, { withFileTypes: true }).sort(
+      (a, b) => a.name.localeCompare(b.name)
+    );
+    for (const entry of entries) {
+      if (entry.isDirectory()) {
+        if (!shouldIgnoreDir(entry.name)) {
+          collectFiles(join(targetPath, entry.name), root, out);
+        }
+      } else if (entry.isFile() && isTargetFile(entry.name)) {
+        const full = join(targetPath, entry.name);
+        const rel = relative(root, full);
+        out.push({ filename: rel, source: readFileSync(full, "utf8") });
+      }
+    }
+  }
+}
+function printHelp() {
+  console.log(`rattle-lens v${VERSION}
+Static contract visualizer & threat-model auditor for Anthropic's Rattle language.
+
+Usage:
+  rattle-lens <file-or-dir> [options]
+
+Options:
+  --format <text|json|markdown>   Output format (default: text)
+  --fail-on <critical|high|medium|none>
+                                  Exit with code 1 if findings meet threshold (default: none)
+  --help, -h                      Show this help message
+  --version, -v                   Show version
+
+Note: Static analysis based on anthropics/rattle THREAT_MODEL docs, not an AnTT proof check.`);
+}
+function parseArgs(argv) {
+  let target;
+  let format = "text";
+  let failOn = "none";
+  let help = false;
+  let version = false;
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--help" || arg === "-h") {
+      help = true;
+    } else if (arg === "--version" || arg === "-v") {
+      version = true;
+    } else if (arg === "--format") {
+      const val = argv[++i];
+      if (val !== "text" && val !== "json" && val !== "markdown") {
+        throw new Error(`Invalid --format value "${val}". Expected text, json, or markdown.`);
+      }
+      format = val;
+    } else if (arg === "--fail-on") {
+      const val = argv[++i];
+      if (val !== "critical" && val !== "high" && val !== "medium" && val !== "none") {
+        throw new Error(`Invalid --fail-on value "${val}". Expected critical, high, medium, or none.`);
+      }
+      failOn = val;
+    } else if (arg.startsWith("-")) {
+      throw new Error(`Unknown flag "${arg}". Run with --help for usage.`);
+    } else if (!target) {
+      target = arg;
+    } else {
+      throw new Error(`Unexpected extra argument "${arg}". Pass one file or directory.`);
+    }
+  }
+  return { target, format, failOn, help, version };
+}
+function shouldFail(failOn, counts) {
+  if (failOn === "none") return false;
+  if (failOn === "critical") return counts.critical > 0;
+  if (failOn === "high") return counts.critical > 0 || counts.high > 0;
+  return counts.critical > 0 || counts.high > 0 || counts.medium > 0;
+}
+function main() {
+  try {
+    const opts = parseArgs(process.argv.slice(2));
+    if (opts.help) {
+      printHelp();
+      return;
+    }
+    if (opts.version) {
+      console.log(VERSION);
+      return;
+    }
+    if (!opts.target) {
+      printHelp();
+      process.exitCode = 1;
+      return;
+    }
+    const absTarget = resolve(process.cwd(), opts.target);
+    const root = statSync(absTarget).isDirectory() ? absTarget : resolve(absTarget, "..");
+    const files = [];
+    collectFiles(absTarget, root, files);
+    if (files.length === 0) {
+      console.error(`No .rt, .rs, .antt, or BUILD.bazel files found under ${opts.target}`);
+      process.exitCode = 1;
+      return;
+    }
+    const result = auditFiles(files);
+    if (opts.format === "json") {
+      console.log(JSON.stringify(result, null, 2));
+    } else if (opts.format === "markdown") {
+      console.log(result.markdown);
+    } else {
+      console.log(
+        `rattle-lens v${VERSION} \u2014 ${result.files.length} file(s) scanned | Score ${result.score}/100 (Grade ${result.grade}) | Critical: ${result.critical}, High: ${result.high}, Medium: ${result.medium}`
+      );
+      for (const fileRes of result.files) {
+        if (fileRes.findings.length === 0) {
+          console.log(`
+${fileRes.file.filename} \u2014 clean (${fileRes.metrics.score}/100 Grade ${fileRes.metrics.grade})`);
+          continue;
+        }
+        console.log(`
+${fileRes.file.filename} (${fileRes.metrics.score}/100 Grade ${fileRes.metrics.grade})`);
+        for (const f of fileRes.findings) {
+          console.log(`  [${f.severity.toUpperCase()}] ${f.ruleId} L${f.line}: ${f.title}`);
+        }
+      }
+      console.log("\nNote: Static audit based on anthropics/rattle threat model docs (not an AnTT proof check).");
+    }
+    if (shouldFail(opts.failOn, result)) {
+      process.exitCode = 1;
+    }
+  } catch (err) {
+    console.error(`rattle-lens error: ${err instanceof Error ? err.message : String(err)}`);
+    process.exitCode = 1;
+  }
+}
+main();

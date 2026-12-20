@@ -1,0 +1,43 @@
+name: 'rattle-lens Contract & Threat-Model Audit'
+description: 'Static contract visualizer and threat-model auditor for Anthropic Rattle (.rt, .rs, BUILD.bazel, .antt).'
+branding:
+  icon: 'shield'
+  color: 'indigo'
+
+inputs:
+  path:
+    description: 'File or directory path to audit'
+    required: false
+    default: '.'
+  fail-on:
+    description: 'Fail threshold: critical, high, medium, or none'
+    required: false
+    default: 'critical'
+  format:
+    description: 'Output format: markdown, text, or json'
+    required: false
+    default: 'markdown'
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: '20'
+
+    - name: Run rattle-lens audit
+      shell: bash
+      run: |
+        REPORT=$(node "${{ github.action_path }}/bin/rattle-lens.mjs" "${{ inputs.path }}" --format "${{ inputs.format }}" --fail-on "${{ inputs.fail-on }}") && STATUS=0 || STATUS=$?
+        echo "$REPORT"
+        if [ "${{ inputs.format }}" = "markdown" ]; then
+          echo "$REPORT" >> "$GITHUB_STEP_SUMMARY"
+        else
+          {
+            echo '```'
+            echo "$REPORT"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+        fi
+        exit "$STATUS"

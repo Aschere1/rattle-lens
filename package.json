@@ -1,0 +1,44 @@
+{
+  "name": "rattle-lens",
+  "version": "0.1.0",
+  "description": "Zero-build contract visualizer and threat-model auditor for Anthropic's Rattle language.",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Aschere1/rattle-lens.git"
+  },
+  "homepage": "https://rattle.sorencraft.com/",
+  "bin": {
+    "rattle-lens": "./bin/rattle-lens.mjs"
+  },
+  "exports": {
+    ".": "./src/core/index.ts"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "npm run build:web && npm run build:cli",
+    "build:web": "tsc --noEmit && vite build",
+    "build:cli": "esbuild src/cli.ts --bundle --platform=node --format=esm --target=node20 --outfile=bin/rattle-lens.mjs --banner:js=\"#!/usr/bin/env node\"",
+    "preview": "vite preview --port 4173 --strictPort",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "keywords": [
+    "rattle",
+    "anthropic",
+    "formal-verification",
+    "static-analysis",
+    "dependent-types",
+    "antt",
+    "rust",
+    "github-action"
+  ],
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "esbuild": "^0.24.2",
+    "typescript": "^5.7.2",
+    "vite": "^6.0.7",
+    "vitest": "^2.1.8"
+  }
+}
