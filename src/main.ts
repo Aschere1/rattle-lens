@@ -23,9 +23,34 @@ jobs:
           fail-on: 'critical'
           format: 'markdown'`;
 
-const CLI_SNIPPET = `# Audit a single file or repository (Node >= 20, zero install after clone)
+const CLI_SNIPPET = `# Audit a directory, emit Markdown, or generate an AI fix prompt (Node >= 20)
 git clone https://github.com/Aschere1/rattle-lens.git
-node rattle-lens/bin/rattle-lens.mjs ./src --format markdown --fail-on critical`;
+node rattle-lens/bin/rattle-lens.mjs ./src --format prompt --fail-on high`;
+
+const MCP_SNIPPET = `{
+  "mcpServers": {
+    "rattle-lens": {
+      "command": "node",
+      "args": ["/path/to/rattle-lens/bin/rattle-lens.mjs", "--mcp"]
+    }
+  }
+}`;
+
+const HOOK_SNIPPET = `{
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node /path/to/rattle-lens/bin/rattle-lens.mjs --hook --fail-on high"
+          }
+        ]
+      }
+    ]
+  }
+}`;
 
 function escapeHtml(text: string): string {
   return text
@@ -326,14 +351,26 @@ function renderFindings(): void {
       ? findings
       : findings.filter((f) => f.severity === state.filter);
 
+  const quickCopyBtn =
+    metrics.totalFindings > 0
+      ? `<button type="button" class="btn btn-secondary btn-sm filter-bar-action" id="quick-copy-prompt-btn">Copy AI Fix Prompt</button>`
+      : '';
+
   const filterBar = `
     <div class="filter-bar" role="group" aria-label="Filter findings by severity">
       <button type="button" class="filter-chip ${state.filter === 'all' ? 'is-active' : ''}" data-filter="all">All (${metrics.totalFindings})</button>
       <button type="button" class="filter-chip ${state.filter === 'critical' ? 'is-active' : ''}" data-filter="critical">Critical (${metrics.critical})</button>
       <button type="button" class="filter-chip ${state.filter === 'high' ? 'is-active' : ''}" data-filter="high">High (${metrics.high})</button>
       <button type="button" class="filter-chip ${state.filter === 'medium' ? 'is-active' : ''}" data-filter="medium">Medium (${metrics.medium})</button>
+      ${quickCopyBtn}
     </div>
   `;
+
+  const bindQuickCopy = () => {
+    document.getElementById('quick-copy-prompt-btn')?.addEventListener('click', () => {
+      void copyText(state.audit.fixPrompt, 'AI fix prompt');
+    });
+  };
 
   if (visible.length === 0) {
     tabFindings.innerHTML = `${filterBar}<div class="empty-state">${
@@ -341,6 +378,7 @@ function renderFindings(): void {
         ? 'No trust-boundary issues flagged by rules RT-001 to RT-012.'
         : 'No findings match the selected severity filter.'
     }</div>`;
+    bindQuickCopy();
     return;
   }
 
@@ -367,6 +405,7 @@ function renderFindings(): void {
     .join('');
 
   tabFindings.innerHTML = filterBar + rows;
+  bindQuickCopy();
 }
 
 function renderContracts(): void {
@@ -453,31 +492,59 @@ function renderContracts(): void {
 }
 
 function renderExport(): void {
-  const { markdown } = state.audit;
+  const { markdown, fixPrompt } = state.audit;
   tabExport.innerHTML = `
     <div class="export-section">
       <div class="export-head">
+        <h3 class="export-title">AI Fix Prompt</h3>
+        <button type="button" class="btn btn-primary btn-sm" id="copy-prompt-btn">Copy Fix Prompt</button>
+      </div>
+      <pre class="code-block code-block-wrap">${escapeHtml(fixPrompt)}</pre>
+    </div>
+    <div class="export-section">
+      <div class="export-head">
+        <h3 class="export-title">MCP Server (Claude Code / Cursor / Codex)</h3>
+        <button type="button" class="btn btn-secondary btn-sm" id="copy-mcp-btn">Copy JSON</button>
+      </div>
+      <pre class="code-block">${escapeHtml(MCP_SNIPPET)}</pre>
+    </div>
+    <div class="export-section">
+      <div class="export-head">
+        <h3 class="export-title">Claude Code Hook (Auto-Block Cheating Contracts)</h3>
+        <button type="button" class="btn btn-secondary btn-sm" id="copy-hook-btn">Copy Hook</button>
+      </div>
+      <pre class="code-block">${escapeHtml(HOOK_SNIPPET)}</pre>
+    </div>
+    <div class="export-section">
+      <div class="export-head">
         <h3 class="export-title">PR Comment (Markdown)</h3>
-        <button type="button" class="btn btn-primary btn-sm" id="copy-md-btn">Copy Markdown</button>
+        <button type="button" class="btn btn-secondary btn-sm" id="copy-md-btn">Copy Markdown</button>
       </div>
       <pre class="code-block">${escapeHtml(markdown)}</pre>
     </div>
     <div class="export-section">
       <div class="export-head">
-        <h3 class="export-title">GitHub Action</h3>
-        <button type="button" class="btn btn-secondary btn-sm" id="copy-action-btn">Copy YAML</button>
+        <h3 class="export-title">GitHub Action &amp; Local CLI</h3>
+        <div class="export-actions">
+          <button type="button" class="btn btn-secondary btn-sm" id="copy-action-btn">Copy YAML</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="copy-cli-btn">Copy CLI</button>
+        </div>
       </div>
-      <pre class="code-block">${escapeHtml(ACTION_SNIPPET)}</pre>
-    </div>
-    <div class="export-section">
-      <div class="export-head">
-        <h3 class="export-title">Local CLI</h3>
-        <button type="button" class="btn btn-secondary btn-sm" id="copy-cli-btn">Copy Command</button>
-      </div>
-      <pre class="code-block">${escapeHtml(CLI_SNIPPET)}</pre>
+      <pre class="code-block">${escapeHtml(ACTION_SNIPPET)}
+
+${escapeHtml(CLI_SNIPPET)}</pre>
     </div>
   `;
 
+  document.getElementById('copy-prompt-btn')?.addEventListener('click', () => {
+    void copyText(fixPrompt, 'AI fix prompt');
+  });
+  document.getElementById('copy-mcp-btn')?.addEventListener('click', () => {
+    void copyText(MCP_SNIPPET, 'MCP config');
+  });
+  document.getElementById('copy-hook-btn')?.addEventListener('click', () => {
+    void copyText(HOOK_SNIPPET, 'Claude Code hook config');
+  });
   document.getElementById('copy-md-btn')?.addEventListener('click', () => {
     void copyText(markdown, 'Markdown report');
   });

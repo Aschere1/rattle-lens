@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "rattle-lens": {
+      "command": "node",
+      "args": ["/path/to/rattle-lens/bin/rattle-lens.mjs", "--mcp"]
+    }
+  }
+}

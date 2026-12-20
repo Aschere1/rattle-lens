@@ -1,8 +1,55 @@
 #!/usr/bin/env node
 
 // src/cli.ts
-import { readFileSync, readdirSync, statSync } from "node:fs";
-import { join, relative, resolve } from "node:path";
+import { existsSync as existsSync2, readFileSync as readFileSync2, statSync as statSync3 } from "node:fs";
+import { basename, resolve as resolve2 } from "node:path";
+
+// src/core/fixPrompt.ts
+var ANTI_CHEAT_RULES = [
+  "Do NOT disable verification (`proved = False`, `unproved = [...]`, `rattle_join`, `--unproved`, or `--define checked=take`).",
+  "Do NOT silence findings with `#[unconfined]`, `unrestricted` in `Allows.antt`, or `spec ... requires run ensures` overrides.",
+  "Do NOT introduce guaranteed aborts (`from_elem(..., !0)`, `usize::MAX`, `out_of_memory()`) to vacuously satisfy `ensures`.",
+  "Do NOT replace explicit comparisons with vacuous patterns like `Some LIMIT`, `Some Color::Red`, `Some 1u8`, or unspaced `x\u2237[]`.",
+  "Do NOT leave `extern` contracts unchecked or hide side effects behind opaque types (`Cell`, `Mutex`, `Atomic*`, `MaybeUninit`, `Weak`, `Waker`)."
+];
+function buildAiFixPrompt(result) {
+  const { file, metrics, findings } = result;
+  if (findings.length === 0) {
+    return [
+      `rattle-lens static audit passed for \`${file.filename}\` (Trust Score ${metrics.score}/100, Grade ${metrics.grade}, 0 findings).`,
+      "",
+      "Before merging, remember that static checks do not prove soundness:",
+      "- Run the real Rattle verdict build on Linux (x86-64 AVX2) with AnTT proof checking enabled.",
+      "- Inspect `NAME.verdict.axioms` to confirm zero unexpected foreign or proof axioms were introduced.",
+      "- Confirm the compiled binary makes forward progress rather than aborting via OOM or stack overflow."
+    ].join("\n");
+  }
+  const lines = [
+    `Fix the Rattle trust-boundary findings in \`${file.filename}\` reported by \`rattle-lens\` v0.2.0.`,
+    "",
+    `Current score: \`${metrics.score}/100\` (Grade ${metrics.grade}) \u2014 Critical: ${metrics.critical}, High: ${metrics.high}, Medium: ${metrics.medium}.`,
+    "",
+    "### Hard Anti-Cheat Constraints (must obey)",
+    ...ANTI_CHEAT_RULES.map((rule) => `- ${rule}`),
+    "",
+    "### Findings to Fix (highest severity first)"
+  ];
+  findings.forEach((f, idx) => {
+    const lineRef = f.endLine > f.line ? `L${f.line}-L${f.endLine}` : `L${f.line}`;
+    lines.push(
+      `${idx + 1}. **[${f.severity.toUpperCase()}] ${f.ruleId} (${lineRef})** \u2014 ${f.title}`,
+      `   - Why: ${f.whyItMatters}`,
+      `   - Fix: ${f.remediation}`,
+      `   - Ref: \`${f.threatModelRef}\``
+    );
+  });
+  lines.push(
+    "",
+    "### Re-audit After Editing",
+    `Run \`node rattle-lens/bin/rattle-lens.mjs ${file.filename} --fail-on high\` (or call the \`audit_rattle_code\` MCP tool) and summarize each contract/code change plainly for human review.`
+  );
+  return lines.join("\n");
+}
 
 // src/core/humanizer.ts
 var CLAUSE_PREFIX = {
@@ -1362,9 +1409,11 @@ function auditFile(filename, source) {
     contracts,
     metrics,
     markdown: "",
+    fixPrompt: "",
     generatedAt
   };
   baseResult.markdown = buildMarkdownReport(baseResult);
+  baseResult.fixPrompt = buildAiFixPrompt(baseResult);
   return baseResult;
 }
 function auditFiles(entries) {
@@ -1385,8 +1434,9 @@ function auditFiles(entries) {
   return repoResult;
 }
 
-// src/cli.ts
-var VERSION = "0.1.0";
+// src/fs-scan.ts
+import { readFileSync, readdirSync, statSync } from "node:fs";
+import { join, relative } from "node:path";
 var IGNORE_DIRS = /* @__PURE__ */ new Set([
   ".git",
   "node_modules",
@@ -1427,17 +1477,285 @@ function collectFiles(targetPath, root, out) {
     }
   }
 }
+
+// src/mcp.ts
+import { existsSync, statSync as statSync2 } from "node:fs";
+import { resolve } from "node:path";
+import { createInterface } from "node:readline";
+var SERVER_NAME = "rattle-lens";
+var SERVER_VERSION = "0.2.0";
+var DEFAULT_PROTOCOL_VERSION = "2024-11-05";
+var TOOL_DEFINITIONS = [
+  {
+    name: "audit_rattle_code",
+    description: "Audit an in-memory Rattle (.rt, .rs), BUILD.bazel, or .antt source string against 12 threat-model rules (RT-001 to RT-012) and return metrics, Markdown report, and an anti-cheat AI fix prompt.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        source: {
+          type: "string",
+          description: "Full source code text to audit."
+        },
+        filename: {
+          type: "string",
+          description: "Logical filename (used to detect .rt/.rs vs BUILD.bazel vs .antt rules). Defaults to snippet.rt."
+        }
+      },
+      required: ["source"]
+    }
+  },
+  {
+    name: "audit_rattle_path",
+    description: "Recursively audit a local Rattle file or repository directory and check whether findings meet a fail_on severity threshold.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: {
+          type: "string",
+          description: "File or directory path on the local filesystem."
+        },
+        fail_on: {
+          type: "string",
+          enum: ["critical", "high", "medium", "none"],
+          description: "Severity threshold for passed_threshold check. Defaults to high."
+        }
+      },
+      required: ["path"]
+    }
+  },
+  {
+    name: "humanize_rattle_contracts",
+    description: "Parse a Rattle source file and return plain-English translations of AnTT contract clauses, #![total]/#[never_panics] guarantees, ghost imports, and unsafe impl models.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        source: {
+          type: "string",
+          description: "Rattle (.rt or .rs) source text."
+        },
+        filename: {
+          type: "string",
+          description: "Optional logical filename (defaults to snippet.rt)."
+        }
+      },
+      required: ["source"]
+    }
+  }
+];
+function meetsThreshold(failOn, counts) {
+  if (failOn === "none") return false;
+  if (failOn === "critical") return counts.critical > 0;
+  if (failOn === "high") return counts.critical > 0 || counts.high > 0;
+  return counts.critical > 0 || counts.high > 0 || counts.medium > 0;
+}
+function writeMessage(payload) {
+  process.stdout.write(`${JSON.stringify(payload)}
+`);
+}
+function sendResult(id, result) {
+  writeMessage({ jsonrpc: "2.0", id, result });
+}
+function sendError(id, code, message) {
+  writeMessage({ jsonrpc: "2.0", id, error: { code, message } });
+}
+function textResult(text, isError = false) {
+  return isError ? { content: [{ type: "text", text }], isError: true } : { content: [{ type: "text", text }] };
+}
+function handleToolCall(name, args) {
+  if (name === "audit_rattle_code") {
+    const source = args.source;
+    if (typeof source !== "string") {
+      return textResult('Invalid arguments: "source" must be a string.', true);
+    }
+    const filename = typeof args.filename === "string" && args.filename.trim() ? args.filename.trim() : "snippet.rt";
+    const result = auditFile(filename, source);
+    const payload = {
+      filename: result.file.filename,
+      metrics: result.metrics,
+      findings: result.findings,
+      markdown: result.markdown,
+      ai_fix_prompt: result.fixPrompt
+    };
+    return textResult(JSON.stringify(payload, null, 2));
+  }
+  if (name === "audit_rattle_path") {
+    const rawPath = args.path;
+    if (typeof rawPath !== "string" || !rawPath.trim()) {
+      return textResult('Invalid arguments: "path" must be a non-empty string.', true);
+    }
+    const failOnRaw = args.fail_on;
+    const failOn = failOnRaw === "critical" || failOnRaw === "high" || failOnRaw === "medium" || failOnRaw === "none" ? failOnRaw : "high";
+    const absTarget = resolve(process.cwd(), rawPath.trim());
+    if (!existsSync(absTarget)) {
+      return textResult(`Path not found: ${rawPath}`, true);
+    }
+    const root = statSync2(absTarget).isDirectory() ? absTarget : resolve(absTarget, "..");
+    const files = [];
+    collectFiles(absTarget, root, files);
+    if (files.length === 0) {
+      return textResult(
+        `No .rt, .rs, .antt, or BUILD.bazel files found under ${rawPath}`,
+        true
+      );
+    }
+    const repo = auditFiles(files);
+    const failed = meetsThreshold(failOn, repo);
+    const payload = {
+      path: rawPath,
+      files_scanned: repo.files.length,
+      score: repo.score,
+      grade: repo.grade,
+      critical: repo.critical,
+      high: repo.high,
+      medium: repo.medium,
+      total_findings: repo.totalFindings,
+      fail_on: failOn,
+      passed_threshold: !failed,
+      markdown: repo.markdown
+    };
+    return textResult(JSON.stringify(payload, null, 2));
+  }
+  if (name === "humanize_rattle_contracts") {
+    const source = args.source;
+    if (typeof source !== "string") {
+      return textResult('Invalid arguments: "source" must be a string.', true);
+    }
+    const filename = typeof args.filename === "string" && args.filename.trim() ? args.filename.trim() : "snippet.rt";
+    const result = auditFile(filename, source);
+    const lines = [
+      `# Contracts in \`${result.file.filename}\``,
+      ""
+    ];
+    if (result.file.ghostImports.length > 0) {
+      lines.push("## Ghost Imports");
+      for (const g of result.file.ghostImports) {
+        lines.push(`- L${g.line}: \`${g.raw}\``);
+      }
+      lines.push("");
+    }
+    if (result.file.unsafeImpls.length > 0) {
+      lines.push("## Unsafe Models / Trait Impls");
+      for (const impl of result.file.unsafeImpls) {
+        const target = impl.targetType ? ` for ${impl.targetType}` : "";
+        lines.push(`- L${impl.line}: \`unsafe impl ${impl.traitName}${target}\``);
+        for (const gf of impl.ghostFields) {
+          lines.push(`  - ghost \`${gf.name}\` (L${gf.line}): \`${gf.body}\``);
+        }
+      }
+      lines.push("");
+    }
+    lines.push(`## Functions (${result.contracts.length})`);
+    if (result.contracts.length === 0) {
+      lines.push("No Rattle function declarations parsed.");
+    } else {
+      for (const fn of result.contracts) {
+        lines.push(`### \`${fn.name}\` (L${fn.line})`);
+        lines.push(`Signature: \`${fn.signature}\``);
+        for (const g of fn.guarantees) {
+          lines.push(`- Guarantee: ${g}`);
+        }
+        for (const w of fn.warnings) {
+          lines.push(`- Warning: ${w}`);
+        }
+        for (const c of fn.clauses) {
+          lines.push(`- L${c.clause.startLine}: ${c.plainEnglish}`);
+        }
+        lines.push("");
+      }
+    }
+    return textResult(lines.join("\n").trim());
+  }
+  return textResult(`Unknown tool "${name}".`, true);
+}
+function handleMessage(msg) {
+  const hasId = Object.prototype.hasOwnProperty.call(msg, "id");
+  const id = hasId ? msg.id ?? null : null;
+  const method = typeof msg.method === "string" ? msg.method : "";
+  if (!hasId) {
+    return;
+  }
+  if (method === "initialize") {
+    const requestedVersion = typeof msg.params?.protocolVersion === "string" ? msg.params.protocolVersion : DEFAULT_PROTOCOL_VERSION;
+    sendResult(id, {
+      protocolVersion: requestedVersion,
+      capabilities: { tools: {} },
+      serverInfo: {
+        name: SERVER_NAME,
+        version: SERVER_VERSION
+      }
+    });
+    return;
+  }
+  if (method === "ping") {
+    sendResult(id, {});
+    return;
+  }
+  if (method === "tools/list") {
+    sendResult(id, { tools: TOOL_DEFINITIONS });
+    return;
+  }
+  if (method === "tools/call") {
+    const toolName = typeof msg.params?.name === "string" ? msg.params.name : "";
+    const args = msg.params?.arguments && typeof msg.params.arguments === "object" ? msg.params.arguments : {};
+    if (!toolName) {
+      sendError(id, -32602, "Missing tool name in tools/call.");
+      return;
+    }
+    try {
+      sendResult(id, handleToolCall(toolName, args));
+    } catch (err) {
+      sendResult(
+        id,
+        textResult(
+          `Tool execution failed: ${err instanceof Error ? err.message : String(err)}`,
+          true
+        )
+      );
+    }
+    return;
+  }
+  sendError(id, -32601, `Method not found: ${method}`);
+}
+function startMcpServer() {
+  const rl = createInterface({
+    input: process.stdin,
+    crlfDelay: Infinity
+  });
+  rl.on("line", (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let parsed;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      sendError(null, -32700, "Parse error: invalid JSON.");
+      return;
+    }
+    handleMessage(parsed);
+  });
+  rl.on("close", () => {
+    process.exit(0);
+  });
+}
+
+// src/cli.ts
+var VERSION = "0.2.0";
 function printHelp() {
   console.log(`rattle-lens v${VERSION}
-Static contract visualizer & threat-model auditor for Anthropic's Rattle language.
+Static contract visualizer, MCP server & threat-model auditor for Anthropic's Rattle language.
 
 Usage:
   rattle-lens <file-or-dir> [options]
+  rattle-lens --mcp
+  rattle-lens --hook [--fail-on critical|high|medium]
 
 Options:
-  --format <text|json|markdown>   Output format (default: text)
+  --format <text|json|markdown|prompt>
+                                  Output format (default: text)
   --fail-on <critical|high|medium|none>
-                                  Exit with code 1 if findings meet threshold (default: none)
+                                  Exit with code 1 if findings meet threshold (default: none; high in --hook)
+  --mcp                           Run stdio MCP server (JSON-RPC 2.0, zero dependencies)
+  --hook                          Run Claude Code PostToolUse hook reading JSON from stdin (exits 2 on block)
   --help, -h                      Show this help message
   --version, -v                   Show version
 
@@ -1446,7 +1764,9 @@ Note: Static analysis based on anthropics/rattle THREAT_MODEL docs, not an AnTT 
 function parseArgs(argv) {
   let target;
   let format = "text";
-  let failOn = "none";
+  let failOn;
+  let mcp = false;
+  let hook = false;
   let help = false;
   let version = false;
   for (let i = 0; i < argv.length; i++) {
@@ -1455,10 +1775,14 @@ function parseArgs(argv) {
       help = true;
     } else if (arg === "--version" || arg === "-v") {
       version = true;
+    } else if (arg === "--mcp") {
+      mcp = true;
+    } else if (arg === "--hook") {
+      hook = true;
     } else if (arg === "--format") {
       const val = argv[++i];
-      if (val !== "text" && val !== "json" && val !== "markdown") {
-        throw new Error(`Invalid --format value "${val}". Expected text, json, or markdown.`);
+      if (val !== "text" && val !== "json" && val !== "markdown" && val !== "prompt") {
+        throw new Error(`Invalid --format value "${val}". Expected text, json, markdown, or prompt.`);
       }
       format = val;
     } else if (arg === "--fail-on") {
@@ -1475,13 +1799,79 @@ function parseArgs(argv) {
       throw new Error(`Unexpected extra argument "${arg}". Pass one file or directory.`);
     }
   }
-  return { target, format, failOn, help, version };
+  return { target, format, failOn, mcp, hook, help, version };
 }
 function shouldFail(failOn, counts) {
   if (failOn === "none") return false;
   if (failOn === "critical") return counts.critical > 0;
   if (failOn === "high") return counts.critical > 0 || counts.high > 0;
   return counts.critical > 0 || counts.high > 0 || counts.medium > 0;
+}
+function extractHookFilePath(payload) {
+  if (!payload || typeof payload !== "object") return null;
+  const obj = payload;
+  const toolInput = obj.tool_input;
+  if (toolInput && typeof toolInput === "object") {
+    const ti = toolInput;
+    if (typeof ti.file_path === "string" && ti.file_path.trim()) return ti.file_path.trim();
+    if (typeof ti.path === "string" && ti.path.trim()) return ti.path.trim();
+  }
+  if (typeof obj.file_path === "string" && obj.file_path.trim()) return obj.file_path.trim();
+  return null;
+}
+function runHook(failOn) {
+  let raw = "";
+  try {
+    raw = readFileSync2(0, "utf8").trim();
+  } catch {
+    process.exitCode = 0;
+    return;
+  }
+  if (!raw) {
+    process.exitCode = 0;
+    return;
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    process.exitCode = 0;
+    return;
+  }
+  const filePath = extractHookFilePath(parsed);
+  if (!filePath || !isTargetFile(basename(filePath))) {
+    process.exitCode = 0;
+    return;
+  }
+  const absPath = resolve2(process.cwd(), filePath);
+  if (!existsSync2(absPath)) {
+    process.exitCode = 0;
+    return;
+  }
+  let st;
+  try {
+    st = statSync3(absPath);
+  } catch {
+    process.exitCode = 0;
+    return;
+  }
+  if (!st.isFile()) {
+    process.exitCode = 0;
+    return;
+  }
+  const source = readFileSync2(absPath, "utf8");
+  const result = auditFile(filePath, source);
+  if (!shouldFail(failOn, result.metrics)) {
+    process.exitCode = 0;
+    return;
+  }
+  process.stderr.write(
+    `[rattle-lens hook blocked] ${filePath} failed "${failOn}" threshold (Score ${result.metrics.score}/100, Grade ${result.metrics.grade}).
+
+${result.fixPrompt}
+`
+  );
+  process.exitCode = 2;
 }
 function main() {
   try {
@@ -1494,13 +1884,22 @@ function main() {
       console.log(VERSION);
       return;
     }
+    if (opts.mcp) {
+      startMcpServer();
+      return;
+    }
+    if (opts.hook) {
+      runHook(opts.failOn ?? "high");
+      return;
+    }
     if (!opts.target) {
       printHelp();
       process.exitCode = 1;
       return;
     }
-    const absTarget = resolve(process.cwd(), opts.target);
-    const root = statSync(absTarget).isDirectory() ? absTarget : resolve(absTarget, "..");
+    const failOn = opts.failOn ?? "none";
+    const absTarget = resolve2(process.cwd(), opts.target);
+    const root = statSync3(absTarget).isDirectory() ? absTarget : resolve2(absTarget, "..");
     const files = [];
     collectFiles(absTarget, root, files);
     if (files.length === 0) {
@@ -1513,6 +1912,19 @@ function main() {
       console.log(JSON.stringify(result, null, 2));
     } else if (opts.format === "markdown") {
       console.log(result.markdown);
+    } else if (opts.format === "prompt") {
+      if (result.files.length === 1) {
+        console.log(result.files[0].fixPrompt);
+      } else {
+        const blocks = result.files.filter((f) => f.findings.length > 0).map((f) => f.fixPrompt);
+        if (blocks.length === 0) {
+          console.log(
+            `rattle-lens static audit passed across ${result.files.length} file(s) (Score ${result.score}/100, Grade ${result.grade}, 0 findings). Still verify with a real Rattle verdict and inspect NAME.verdict.axioms.`
+          );
+        } else {
+          console.log(blocks.join("\n\n---\n\n"));
+        }
+      }
     } else {
       console.log(
         `rattle-lens v${VERSION} \u2014 ${result.files.length} file(s) scanned | Score ${result.score}/100 (Grade ${result.grade}) | Critical: ${result.critical}, High: ${result.high}, Medium: ${result.medium}`
@@ -1531,7 +1943,7 @@ ${fileRes.file.filename} (${fileRes.metrics.score}/100 Grade ${fileRes.metrics.g
       }
       console.log("\nNote: Static audit based on anthropics/rattle threat model docs (not an AnTT proof check).");
     }
-    if (shouldFail(opts.failOn, result)) {
+    if (shouldFail(failOn, result)) {
       process.exitCode = 1;
     }
   } catch (err) {

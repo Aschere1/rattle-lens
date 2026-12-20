@@ -6,7 +6,7 @@
     <title>rattle-lens — Rattle Contract Visualizer &amp; Threat-Model Auditor</title>
     <meta
       name="description"
-      content="Zero-build browser workbench, CLI, and GitHub Action for inspecting Anthropic Rattle contracts, humanizing AnTT clauses, and auditing trust boundaries from THREAT_MODEL.md."
+      content="Zero-build browser workbench, local MCP server, Claude Code hook, and GitHub Action for auditing Anthropic Rattle contracts against THREAT_MODEL.md."
     />
     <link rel="canonical" href="https://rattle.sorencraft.com/" />
     <link
@@ -72,7 +72,7 @@
           <span class="ink-muted">Audit every trust boundary.</span>
         </h1>
         <p class="intro-copy">
-          Paste <code>.rt</code>, <code>.rs</code>, <code>BUILD.bazel</code>, or <code>.antt</code> files—or load directly from GitHub—to humanize AnTT clauses and flag patterns documented in the <code>anthropics/rattle</code> threat model.
+          Paste <code>.rt</code>, <code>.rs</code>, <code>BUILD.bazel</code>, or <code>.antt</code> files—or run via CLI, MCP server, and Claude Code hooks—to catch contract shortcuts from the <code>anthropics/rattle</code> threat model.
         </p>
       </section>
 
@@ -169,7 +169,7 @@
               role="tab"
               aria-selected="false"
             >
-              PR &amp; CLI
+              AI &amp; CI
             </button>
           </div>
 

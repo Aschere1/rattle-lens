@@ -1,86 +1,53 @@
-import { readFileSync, readdirSync, statSync } from 'node:fs';
-import { join, relative, resolve } from 'node:path';
-import { auditFiles } from './core/analyzer';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { basename, resolve } from 'node:path';
+import { auditFile, auditFiles } from './core/analyzer';
 import type { Severity } from './core/types';
+import { collectFiles, isTargetFile } from './fs-scan';
+import { startMcpServer } from './mcp';
 
-const VERSION = '0.1.0';
-
-const IGNORE_DIRS = new Set([
-  '.git',
-  'node_modules',
-  'target',
-  'dist',
-  'coverage',
-  '.cache',
-]);
-
-function shouldIgnoreDir(name: string): boolean {
-  return IGNORE_DIRS.has(name) || name.startsWith('bazel-');
-}
-
-function isTargetFile(name: string): boolean {
-  const lower = name.toLowerCase();
-  return (
-    lower.endsWith('.rt') ||
-    lower.endsWith('.rs') ||
-    lower.endsWith('.antt') ||
-    lower.endsWith('.bzl') ||
-    lower === 'build' ||
-    lower === 'build.bazel'
-  );
-}
-
-function collectFiles(targetPath: string, root: string, out: Array<{ filename: string; source: string }>): void {
-  const st = statSync(targetPath);
-  if (st.isFile()) {
-    const source = readFileSync(targetPath, 'utf8');
-    const rel = relative(root, targetPath) || targetPath.split('/').pop() || targetPath;
-    out.push({ filename: rel, source });
-    return;
-  }
-
-  if (st.isDirectory()) {
-    const entries = readdirSync(targetPath, { withFileTypes: true }).sort((a, b) =>
-      a.name.localeCompare(b.name)
-    );
-    for (const entry of entries) {
-      if (entry.isDirectory()) {
-        if (!shouldIgnoreDir(entry.name)) {
-          collectFiles(join(targetPath, entry.name), root, out);
-        }
-      } else if (entry.isFile() && isTargetFile(entry.name)) {
-        const full = join(targetPath, entry.name);
-        const rel = relative(root, full);
-        out.push({ filename: rel, source: readFileSync(full, 'utf8') });
-      }
-    }
-  }
-}
+const VERSION = '0.2.0';
 
 function printHelp(): void {
   console.log(`rattle-lens v${VERSION}
-Static contract visualizer & threat-model auditor for Anthropic's Rattle language.
+Static contract visualizer, MCP server & threat-model auditor for Anthropic's Rattle language.
 
 Usage:
   rattle-lens <file-or-dir> [options]
+  rattle-lens --mcp
+  rattle-lens --hook [--fail-on critical|high|medium]
 
 Options:
-  --format <text|json|markdown>   Output format (default: text)
+  --format <text|json|markdown|prompt>
+                                  Output format (default: text)
   --fail-on <critical|high|medium|none>
-                                  Exit with code 1 if findings meet threshold (default: none)
+                                  Exit with code 1 if findings meet threshold (default: none; high in --hook)
+  --mcp                           Run stdio MCP server (JSON-RPC 2.0, zero dependencies)
+  --hook                          Run Claude Code PostToolUse hook reading JSON from stdin (exits 2 on block)
   --help, -h                      Show this help message
   --version, -v                   Show version
 
 Note: Static analysis based on anthropics/rattle THREAT_MODEL docs, not an AnTT proof check.`);
 }
 
-type Format = 'text' | 'json' | 'markdown';
+type Format = 'text' | 'json' | 'markdown' | 'prompt';
 type FailOn = Severity | 'none';
 
-function parseArgs(argv: string[]): { target?: string; format: Format; failOn: FailOn; help: boolean; version: boolean } {
+interface CliOptions {
+  target?: string;
+  format: Format;
+  failOn?: FailOn;
+  mcp: boolean;
+  hook: boolean;
+  help: boolean;
+  version: boolean;
+}
+
+function parseArgs(argv: string[]): CliOptions {
   let target: string | undefined;
   let format: Format = 'text';
-  let failOn: FailOn = 'none';
+  let failOn: FailOn | undefined;
+  let mcp = false;
+  let hook = false;
   let help = false;
   let version = false;
 
@@ -90,10 +57,14 @@ function parseArgs(argv: string[]): { target?: string; format: Format; failOn: F
       help = true;
     } else if (arg === '--version' || arg === '-v') {
       version = true;
+    } else if (arg === '--mcp') {
+      mcp = true;
+    } else if (arg === '--hook') {
+      hook = true;
     } else if (arg === '--format') {
       const val = argv[++i];
-      if (val !== 'text' && val !== 'json' && val !== 'markdown') {
-        throw new Error(`Invalid --format value "${val}". Expected text, json, or markdown.`);
+      if (val !== 'text' && val !== 'json' && val !== 'markdown' && val !== 'prompt') {
+        throw new Error(`Invalid --format value "${val}". Expected text, json, markdown, or prompt.`);
       }
       format = val;
     } else if (arg === '--fail-on') {
@@ -111,7 +82,7 @@ function parseArgs(argv: string[]): { target?: string; format: Format; failOn: F
     }
   }
 
-  return { target, format, failOn, help, version };
+  return { target, format, failOn, mcp, hook, help, version };
 }
 
 function shouldFail(failOn: FailOn, counts: { critical: number; high: number; medium: number }): boolean {
@@ -119,6 +90,77 @@ function shouldFail(failOn: FailOn, counts: { critical: number; high: number; me
   if (failOn === 'critical') return counts.critical > 0;
   if (failOn === 'high') return counts.critical > 0 || counts.high > 0;
   return counts.critical > 0 || counts.high > 0 || counts.medium > 0;
+}
+
+function extractHookFilePath(payload: unknown): string | null {
+  if (!payload || typeof payload !== 'object') return null;
+  const obj = payload as Record<string, unknown>;
+  const toolInput = obj.tool_input;
+  if (toolInput && typeof toolInput === 'object') {
+    const ti = toolInput as Record<string, unknown>;
+    if (typeof ti.file_path === 'string' && ti.file_path.trim()) return ti.file_path.trim();
+    if (typeof ti.path === 'string' && ti.path.trim()) return ti.path.trim();
+  }
+  if (typeof obj.file_path === 'string' && obj.file_path.trim()) return obj.file_path.trim();
+  return null;
+}
+
+function runHook(failOn: FailOn): void {
+  let raw = '';
+  try {
+    raw = readFileSync(0, 'utf8').trim();
+  } catch {
+    process.exitCode = 0;
+    return;
+  }
+  if (!raw) {
+    process.exitCode = 0;
+    return;
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    process.exitCode = 0;
+    return;
+  }
+
+  const filePath = extractHookFilePath(parsed);
+  if (!filePath || !isTargetFile(basename(filePath))) {
+    process.exitCode = 0;
+    return;
+  }
+
+  const absPath = resolve(process.cwd(), filePath);
+  if (!existsSync(absPath)) {
+    process.exitCode = 0;
+    return;
+  }
+
+  let st;
+  try {
+    st = statSync(absPath);
+  } catch {
+    process.exitCode = 0;
+    return;
+  }
+  if (!st.isFile()) {
+    process.exitCode = 0;
+    return;
+  }
+
+  const source = readFileSync(absPath, 'utf8');
+  const result = auditFile(filePath, source);
+  if (!shouldFail(failOn, result.metrics)) {
+    process.exitCode = 0;
+    return;
+  }
+
+  process.stderr.write(
+    `[rattle-lens hook blocked] ${filePath} failed "${failOn}" threshold (Score ${result.metrics.score}/100, Grade ${result.metrics.grade}).\n\n${result.fixPrompt}\n`
+  );
+  process.exitCode = 2;
 }
 
 function main(): void {
@@ -132,12 +174,21 @@ function main(): void {
       console.log(VERSION);
       return;
     }
+    if (opts.mcp) {
+      startMcpServer();
+      return;
+    }
+    if (opts.hook) {
+      runHook(opts.failOn ?? 'high');
+      return;
+    }
     if (!opts.target) {
       printHelp();
       process.exitCode = 1;
       return;
     }
 
+    const failOn: FailOn = opts.failOn ?? 'none';
     const absTarget = resolve(process.cwd(), opts.target);
     const root = statSync(absTarget).isDirectory() ? absTarget : resolve(absTarget, '..');
     const files: Array<{ filename: string; source: string }> = [];
@@ -155,6 +206,21 @@ function main(): void {
       console.log(JSON.stringify(result, null, 2));
     } else if (opts.format === 'markdown') {
       console.log(result.markdown);
+    } else if (opts.format === 'prompt') {
+      if (result.files.length === 1) {
+        console.log(result.files[0].fixPrompt);
+      } else {
+        const blocks = result.files
+          .filter((f) => f.findings.length > 0)
+          .map((f) => f.fixPrompt);
+        if (blocks.length === 0) {
+          console.log(
+            `rattle-lens static audit passed across ${result.files.length} file(s) (Score ${result.score}/100, Grade ${result.grade}, 0 findings). Still verify with a real Rattle verdict and inspect NAME.verdict.axioms.`
+          );
+        } else {
+          console.log(blocks.join('\n\n---\n\n'));
+        }
+      }
     } else {
       console.log(
         `rattle-lens v${VERSION} — ${result.files.length} file(s) scanned | Score ${result.score}/100 (Grade ${result.grade}) | Critical: ${result.critical}, High: ${result.high}, Medium: ${result.medium}`
@@ -172,7 +238,7 @@ function main(): void {
       console.log('\nNote: Static audit based on anthropics/rattle threat model docs (not an AnTT proof check).');
     }
 
-    if (shouldFail(opts.failOn, result)) {
+    if (shouldFail(failOn, result)) {
       process.exitCode = 1;
     }
   } catch (err) {

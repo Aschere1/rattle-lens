@@ -156,6 +156,7 @@ export interface AuditResult {
   contracts: HumanizedFunction[];
   metrics: AuditMetrics;
   markdown: string;
+  fixPrompt: string;
   generatedAt: string;
 }
 

@@ -1,6 +1,6 @@
 {
   "name": "rattle-lens",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Zero-build contract visualizer and threat-model auditor for Anthropic's Rattle language.",
   "type": "module",
   "license": "MIT",

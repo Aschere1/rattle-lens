@@ -807,6 +807,10 @@ a:focus-visible {
   color: #ffffff;
 }
 
+.filter-bar-action {
+  margin-left: auto;
+}
+
 .finding-row {
   padding: 14px 16px;
   border-bottom: 1px solid var(--border);
@@ -1029,8 +1033,15 @@ a:focus-visible {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 8px;
   margin-bottom: 8px;
+}
+
+.export-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
 }
 
 .export-title {
@@ -1053,6 +1064,13 @@ a:focus-visible {
   overflow-x: auto;
   max-width: 100%;
   white-space: pre;
+}
+
+.code-block-wrap {
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 220px;
+  overflow-y: auto;
 }
 
 /* Empty State */
@@ -1166,6 +1184,10 @@ a:focus-visible {
 
   .panel-header {
     padding: 10px 12px;
+  }
+
+  .filter-bar-action {
+    margin-left: 0;
   }
 
   .url-loader,

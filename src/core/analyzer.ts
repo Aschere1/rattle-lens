@@ -1,3 +1,4 @@
+import { buildAiFixPrompt } from './fixPrompt';
 import { humanizeFunction } from './humanizer';
 import { buildMarkdownReport, buildRepoMarkdownReport } from './markdown';
 import { parseSource, stripRustCommentsAndStrings } from './parser';
@@ -750,10 +751,12 @@ export function auditFile(filename: string, source: string): AuditResult {
     contracts,
     metrics,
     markdown: '',
+    fixPrompt: '',
     generatedAt,
   };
 
   baseResult.markdown = buildMarkdownReport(baseResult);
+  baseResult.fixPrompt = buildAiFixPrompt(baseResult);
   return baseResult;
 }
 

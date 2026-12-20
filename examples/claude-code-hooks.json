@@ -1,0 +1,15 @@
+{
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node /path/to/rattle-lens/bin/rattle-lens.mjs --hook --fail-on high"
+          }
+        ]
+      }
+    ]
+  }
+}

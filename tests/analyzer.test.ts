@@ -147,6 +147,20 @@ pub fn run_step(x: u32) -> u32 {
     expect(res.markdown).toContain('| Severity | Rule | Line | Finding | Threat Model Ref |');
     expect(res.markdown).toContain('RT-001');
   });
+
+  it('generates anti-cheat AI fix prompts for flagged and clean files', () => {
+    const traps = PRESETS.find((p) => p.id === 'ai-traps')!;
+    const flagged = auditFile(traps.filename, traps.source);
+    expect(flagged.fixPrompt).toContain('Hard Anti-Cheat Constraints');
+    expect(flagged.fixPrompt).toContain('proved = False');
+    expect(flagged.fixPrompt).toContain('RT-005');
+    expect(flagged.fixPrompt).toContain('from_elem');
+
+    const clean = auditFile('pure.rt', 'pub fn add(a: u32, b: u32) -> u32\n    ensures { result ≡ a + b }\n{ a + b }\n');
+    expect(clean.metrics.totalFindings).toBe(0);
+    expect(clean.fixPrompt).toContain('static audit passed');
+    expect(clean.fixPrompt).toContain('NAME.verdict.axioms');
+  });
 });
 
 describe('CLI integration', () => {
