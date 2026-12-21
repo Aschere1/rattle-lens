@@ -17,15 +17,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: Aschere1/rattle-lens@main
         with:
           path: '.'
+          diff-base: 'origin/main'
           fail-on: 'critical'
           format: 'markdown'`;
 
-const CLI_SNIPPET = `# Audit a directory, emit Markdown, or generate an AI fix prompt (Node >= 20)
+const CLI_SNIPPET = `# Audit a repo, emit SARIF 2.1.0, or diff contracts vs main (Node >= 20)
 git clone https://github.com/Aschere1/rattle-lens.git
-node rattle-lens/bin/rattle-lens.mjs ./src --format prompt --fail-on high`;
+node rattle-lens/bin/rattle-lens.mjs ./src --format sarif --fail-on high
+node rattle-lens/bin/rattle-lens.mjs --diff origin/main --format prompt --fail-on high`;
 
 const MCP_SNIPPET = `{
   "mcpServers": {
@@ -35,6 +39,7 @@ const MCP_SNIPPET = `{
     }
   }
 }`;
+// Tools: audit_rattle_code, audit_rattle_path, humanize_rattle_contracts, diff_rattle_contracts
 
 const HOOK_SNIPPET = `{
   "hooks": {
@@ -503,7 +508,7 @@ function renderExport(): void {
     </div>
     <div class="export-section">
       <div class="export-head">
-        <h3 class="export-title">MCP Server (Claude Code / Cursor / Codex)</h3>
+        <h3 class="export-title">MCP Server (4 Tools: Audit, Humanize &amp; Diff)</h3>
         <button type="button" class="btn btn-secondary btn-sm" id="copy-mcp-btn">Copy JSON</button>
       </div>
       <pre class="code-block">${escapeHtml(MCP_SNIPPET)}</pre>
