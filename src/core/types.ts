@@ -45,6 +45,8 @@ export interface ParsedParam {
 
 export interface ParsedFunction {
   name: string;
+  container?: string;
+  qualifiedName: string;
   line: number;
   signatureLineEnd: number;
   bodyStartLine?: number;

@@ -1,7 +1,7 @@
 import { buildAiFixPrompt } from './fixPrompt';
 import { humanizeFunction } from './humanizer';
 import { buildMarkdownReport, buildRepoMarkdownReport } from './markdown';
-import { parseSource, stripRustCommentsAndStrings } from './parser';
+import { parseSource, stripAnttCommentsAndStrings, stripRustCommentsAndStrings } from './parser';
 import type {
   AuditGrade,
   AuditMetrics,
@@ -135,14 +135,47 @@ function makeScore(findings: Finding[]): { score: number; grade: AuditGrade } {
   return { score, grade };
 }
 
+function splitBazelLine(rawLine: string): { code: string; comment: string } {
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < rawLine.length; i++) {
+    const ch = rawLine[i];
+    if (quote) {
+      if (ch === '\\' && i + 1 < rawLine.length) {
+        i++;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === '#') {
+      return { code: rawLine.slice(0, i), comment: rawLine.slice(i) };
+    }
+  }
+  return { code: rawLine, comment: '' };
+}
+
+function offsetToLine(offset: number, lines: string[]): number {
+  let pos = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const nextPos = pos + lines[i].length + 1;
+    if (offset < nextPos) return i + 1;
+    pos = nextPos;
+  }
+  return Math.max(1, lines.length);
+}
+
 function analyzeBazel(file: ParsedFile, push: (f: Omit<Finding, 'id'>) => void): void {
   const { lines } = file;
+  const codeLines: string[] = [];
+
   lines.forEach((rawLine, idx) => {
     const lineNo = idx + 1;
-    const trimmed = rawLine.trim();
-    const isComment = trimmed.startsWith('#');
+    const { code, comment } = splitBazelLine(rawLine);
+    codeLines.push(code);
 
-    if (!isComment && /\bproved\s*=\s*False\b/.test(rawLine)) {
+    if (/\bproved\s*=\s*False\b/.test(code)) {
       push({
         ruleId: 'RT-002',
         severity: 'critical',
@@ -156,21 +189,7 @@ function analyzeBazel(file: ParsedFile, push: (f: Omit<Finding, 'id'>) => void):
       });
     }
 
-    if (!isComment && /\bunproved\s*=\s*\[/.test(rawLine)) {
-      push({
-        ruleId: 'RT-002',
-        severity: 'critical',
-        title: 'unproved = [...] excludes modules from proof checking',
-        line: lineNo,
-        endLine: lineNo,
-        excerpt: excerptLine(lines, lineNo),
-        threatModelRef: 'THREAT_MODEL.md#known-holes',
-        whyItMatters: 'Unproved modules can satisfy false contracts while the surrounding library still builds.',
-        remediation: 'Remove unproved entries before relying on any downstream contract guarantee.',
-      });
-    }
-
-    if (!isComment && /\brattle_join\s*\(/.test(rawLine)) {
+    if (/\brattle_join\s*\(/.test(code)) {
       push({
         ruleId: 'RT-002',
         severity: 'critical',
@@ -184,11 +203,23 @@ function analyzeBazel(file: ParsedFile, push: (f: Omit<Finding, 'id'>) => void):
       });
     }
 
-    if (/--unproved\b/.test(rawLine)) {
+    if (/--unproved\b/.test(code)) {
       push({
         ruleId: 'RT-002',
-        severity: isComment ? 'medium' : 'critical',
-        title: isComment ? 'Reference to --unproved flag in build file' : '--unproved bypasses verdict proof checks',
+        severity: 'critical',
+        title: '--unproved bypasses verdict proof checks',
+        line: lineNo,
+        endLine: lineNo,
+        excerpt: excerptLine(lines, lineNo),
+        threatModelRef: 'THREAT_MODEL_DETAILS.md#what-a-proved-build-guarantees',
+        whyItMatters: 'Executables built with --unproved carry no memory safety or contract guarantees.',
+        remediation: 'Ensure CI builds release binaries strictly via verdict targets without --unproved.',
+      });
+    } else if (/--unproved\b/.test(comment)) {
+      push({
+        ruleId: 'RT-002',
+        severity: 'medium',
+        title: 'Reference to --unproved flag in build file comment',
         line: lineNo,
         endLine: lineNo,
         excerpt: excerptLine(lines, lineNo),
@@ -198,11 +229,23 @@ function analyzeBazel(file: ParsedFile, push: (f: Omit<Finding, 'id'>) => void):
       });
     }
 
-    if (/checked\s*=\s*take\b/.test(rawLine)) {
+    if (/checked\s*=\s*take\b/.test(code)) {
       push({
         ruleId: 'RT-002',
-        severity: isComment ? 'medium' : 'critical',
+        severity: 'critical',
         title: 'Prechecked proofs (--define checked=take) expand trusted base',
+        line: lineNo,
+        endLine: lineNo,
+        excerpt: excerptLine(lines, lineNo),
+        threatModelRef: 'THREAT_MODEL_DETAILS.md#what-is-trusted',
+        whyItMatters: 'With checked=take, Rattle trusts whatever produced the prechecked proof files without re-checking them.',
+        remediation: 'Verify proofs from scratch in CI when auditing untrusted commits or PRs.',
+      });
+    } else if (/checked\s*=\s*take\b/.test(comment)) {
+      push({
+        ruleId: 'RT-002',
+        severity: 'medium',
+        title: 'Reference to checked=take in build file comment',
         line: lineNo,
         endLine: lineNo,
         excerpt: excerptLine(lines, lineNo),
@@ -212,7 +255,7 @@ function analyzeBazel(file: ParsedFile, push: (f: Omit<Finding, 'id'>) => void):
       });
     }
 
-    if (!isComment && /\brattle_logic\s*\(/.test(rawLine)) {
+    if (/\brattle_logic\s*\(/.test(code)) {
       push({
         ruleId: 'RT-011',
         severity: 'medium',
@@ -226,16 +269,56 @@ function analyzeBazel(file: ParsedFile, push: (f: Omit<Finding, 'id'>) => void):
       });
     }
   });
+
+  // Multi-line comment-stripped checks for non-empty unproved/unproved_tests/axioms lists
+  const fullCode = codeLines.join('\n');
+  const listRe = /\b(unproved_tests|unproved|axioms)\s*=\s*\[([^\]]*)\]/g;
+  let lm: RegExpExecArray | null;
+  while ((lm = listRe.exec(fullCode)) !== null) {
+    const key = lm[1];
+    const itemsRaw = lm[2].replace(/[\s,]+/g, '');
+    if (!itemsRaw) continue;
+    const lineNo = offsetToLine(lm.index, codeLines);
+    const endLine = offsetToLine(lm.index + lm[0].length - 1, codeLines);
+
+    if (key === 'axioms') {
+      push({
+        ruleId: 'RT-011',
+        severity: 'high',
+        title: 'axioms = [...] declares trusted crate axioms',
+        line: lineNo,
+        endLine,
+        excerpt: excerptLine(lines, lineNo),
+        threatModelRef: 'THREAT_MODEL.md#what-is-trusted',
+        whyItMatters: 'Every listed axiom is accepted without proof; one inconsistent axiom invalidates all guarantees.',
+        remediation: 'Review every entry in axioms = [...] and confirm it matches NAME.verdict.axioms.',
+      });
+    } else {
+      push({
+        ruleId: 'RT-002',
+        severity: 'critical',
+        title: `${key} = [...] excludes modules from proof checking`,
+        line: lineNo,
+        endLine,
+        excerpt: excerptLine(lines, lineNo),
+        threatModelRef: 'THREAT_MODEL.md#known-holes',
+        whyItMatters: 'Unproved modules can satisfy false contracts while the surrounding library still builds.',
+        remediation: `Remove ${key} entries before relying on any downstream contract guarantee.`,
+      });
+    }
+  }
 }
 
 function analyzeAntt(file: ParsedFile, push: (f: Omit<Finding, 'id'>) => void): void {
   const { lines } = file;
-  lines.forEach((rawLine, idx) => {
-    const lineNo = idx + 1;
-    const trimmed = rawLine.trim();
-    if (trimmed.startsWith('--')) return;
+  const isProofFile = /(?:^|\/)(?:proofs?|lemmas?)\//i.test(file.filename);
+  const cleanedLines = stripAnttCommentsAndStrings(file.source).split(/\r?\n/);
 
-    if (/\b(axiom|postulate)\b/.test(rawLine)) {
+  cleanedLines.forEach((cleanLine, idx) => {
+    const lineNo = idx + 1;
+    if (!cleanLine.trim()) return;
+
+    if (/\b(axiom|postulate)\b/.test(cleanLine)) {
       push({
         ruleId: 'RT-011',
         severity: 'high',
@@ -249,7 +332,7 @@ function analyzeAntt(file: ParsedFile, push: (f: Omit<Finding, 'id'>) => void): 
       });
     }
 
-    if (/\b(hole|sorry)\b/.test(rawLine)) {
+    if (/\b(hole|sorry)\b/.test(cleanLine)) {
       push({
         ruleId: 'RT-002',
         severity: 'critical',
@@ -263,21 +346,21 @@ function analyzeAntt(file: ParsedFile, push: (f: Omit<Finding, 'id'>) => void): 
       });
     }
 
-    if (/\b(unfold|search)\b/.test(rawLine)) {
+    if (!isProofFile && /\b(unfold|search)\b/.test(cleanLine)) {
       push({
         ruleId: 'RT-011',
         severity: 'medium',
-        title: 'Tactic or unfold inside spec/proof definition',
+        title: 'Tactic or unfold inside spec/definition file',
         line: lineNo,
         endLine: lineNo,
         excerpt: excerptLine(lines, lineNo),
         threatModelRef: 'THREAT_MODEL_DETAILS.md#contracts-that-mislead',
-        whyItMatters: 'A tactic like `search` or `unfold` can pick a different definition depending on build order.',
+        whyItMatters: 'A tactic like `search` or `unfold` inside a spec definition can pick a different definition depending on build order.',
         remediation: 'Inline explicit definitions in specs/ so printed types match intended semantics.',
       });
     }
 
-    if (/\bunrestricted\b/.test(rawLine)) {
+    if (/\bunrestricted\b/.test(cleanLine)) {
       push({
         ruleId: 'RT-010',
         severity: 'high',
@@ -446,9 +529,19 @@ function analyzeRattle(file: ParsedFile, push: (f: Omit<Finding, 'id'>) => void)
   });
 
   // Per-function checks
+  const isPlainRustFile = file.filename.toLowerCase().endsWith('.rs');
+  const fileHasRattleMarkers =
+    file.hasCrateTotal ||
+    file.hasCrateNeverPanics ||
+    file.hasDialectRust ||
+    file.ghostImports.length > 0 ||
+    file.functions.some((f) => f.clauses.length > 0 || f.hasPartial || f.hasUnconfined) ||
+    cleanedLines.some((l) => /\bprove!\s*\(/.test(l));
+
   for (const fn of file.functions) {
-    // RT-001: extern fn outside extern block (or raw-ptr safe fn inside extern block)
-    if (fn.isExtern && !fn.inExternBlock) {
+    // RT-001: extern fn declaration (no Rattle body) outside extern block
+    // Exported `extern "C" fn foo(...) { ... }` definitions are NOT foreign imports.
+    if (fn.isExtern && !fn.inExternBlock && !fn.bodyStartLine) {
       push({
         ruleId: 'RT-001',
         severity: 'critical',
@@ -544,8 +637,13 @@ function analyzeRattle(file: ParsedFile, push: (f: Omit<Finding, 'id'>) => void)
       });
     }
 
-    // RT-012: unconstrained main
-    if (fn.isMain && !fn.hasAlwaysIo && !fn.clauses.some((c) => c.kind === 'limited_to')) {
+    // RT-012: unconstrained main (skip plain Rust .rs helpers with zero Rattle markers)
+    if (
+      fn.isMain &&
+      (!isPlainRustFile || fileHasRattleMarkers) &&
+      !fn.hasAlwaysIo &&
+      !fn.clauses.some((c) => c.kind === 'limited_to')
+    ) {
       push({
         ruleId: 'RT-012',
         severity: 'medium',
@@ -567,7 +665,7 @@ function analyzeRattle(file: ParsedFile, push: (f: Omit<Finding, 'id'>) => void)
 
     // Inspect each clause for RT-004, RT-008, RT-009, RT-012
     for (const clause of fn.clauses) {
-      const body = clause.body;
+      const body = stripAnttCommentsAndStrings(clause.body);
 
       // RT-004: Misleading pattern matches in AnTT clauses
       const upperCtorMatch = body.match(/\b(Some|Ok)\s+([A-Z][A-Z0-9_]{2,})\b/);

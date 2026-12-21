@@ -161,6 +161,65 @@ pub fn run_step(x: u32) -> u32 {
     expect(clean.fixPrompt).toContain('static audit passed');
     expect(clean.fixPrompt).toContain('NAME.verdict.axioms');
   });
+
+  it('eliminates corpus false positives across Bazel, AnTT proofs, extern defs, and plain Rust', () => {
+    // 1. Bazel: inline # comments, empty unproved = [], and axioms = [...]
+    const bazel = `
+rattle_library(
+    name = "clean",
+    unproved = [], # proved = False should be ignored in inline comment
+    axioms = ["Prim.Axiom.lem"],
+)
+rattle_library(
+    name = "skip_multi",
+    unproved = [
+        "src/skipped.rt",
+    ],
+)
+`;
+    const bazelRes = auditFile('pkg/BUILD.bazel', bazel);
+    expect(bazelRes.findings.filter((f) => f.ruleId === 'RT-002' && f.line === 4)).toHaveLength(0);
+    expect(bazelRes.findings.filter((f) => f.ruleId === 'RT-011' && f.severity === 'high' && f.line === 5)).toHaveLength(1);
+    expect(bazelRes.findings.filter((f) => f.ruleId === 'RT-002' && f.severity === 'critical' && f.line === 9)).toHaveLength(1);
+
+    // 2. AnTT: inline -- comments ignored; unfold allowed in Proofs/, still flagged in specs/
+    const proofRes = auditFile('logic/src/Proofs/Calls.antt', 'def ok := refl -- axiom hole unrestricted\nrw (unfold foo in refl)\n');
+    expect(proofRes.metrics.totalFindings).toBe(0);
+    const specRes = auditFile('logic/src/Specs/Foo.antt', 'def bad := unfold foo\n');
+    expect(specRes.findings.some((f) => f.ruleId === 'RT-011')).toBe(true);
+
+    // 3. extern "Rattle" block and exported extern "C" fn with body are not FFI axioms
+    const rattleExt = `
+extern "Rattle" {
+    fn internal_hook();
+}
+extern "C" fn exported_cb(x: u32) -> u32 { x }
+`;
+    const extRes = auditFile('src/ffi.rt', rattleExt);
+    expect(extRes.findings.filter((f) => f.ruleId === 'RT-001')).toHaveLength(0);
+
+    // 4. Plain Rust helper main.rs with zero Rattle markers avoids RT-012 noise
+    const rustHelper = auditFile('tools/batch/main.rs', 'fn main() { println!("hi"); }\n');
+    expect(rustHelper.findings.filter((f) => f.ruleId === 'RT-012')).toHaveLength(0);
+
+    // 5. Same-line attributes #[inline] #[total], container scope qualifiedName, inline AnTT comments in clauses
+    const scoped = `
+mod math {
+    impl Counter {
+        #[inline] #[total]
+        pub fn read(&self, x: Option<u8>) -> u8
+            ensures { result ≡ 0 -- Some LIMIT bytes_out
+            }
+        { 0 }
+    }
+}
+`;
+    const scopedRes = auditFile('src/counter.rt', scoped);
+    const fn = scopedRes.file.functions[0];
+    expect(fn.qualifiedName).toBe('math::Counter::read');
+    expect(fn.effectiveTotal).toBe(true);
+    expect(scopedRes.findings.filter((f) => f.ruleId === 'RT-004' || f.ruleId === 'RT-009')).toHaveLength(0);
+  });
 });
 
 describe('CLI integration', () => {

@@ -150,6 +150,56 @@ export function stripRustCommentsAndStrings(source: string): string {
   return out.join('');
 }
 
+/**
+ * Strip AnTT line comments (`-- ...`) and double-quoted strings while keeping
+ * exact line/column offsets (newlines are preserved; replaced chars become spaces).
+ */
+export function stripAnttCommentsAndStrings(source: string): string {
+  const out: string[] = [];
+  let i = 0;
+  const n = source.length;
+
+  while (i < n) {
+    const ch = source[i];
+    const next = source[i + 1];
+
+    if (ch === '-' && next === '-') {
+      out.push(' ', ' ');
+      i += 2;
+      while (i < n && source[i] !== '\n') {
+        out.push(' ');
+        i++;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      out.push('"');
+      i++;
+      while (i < n) {
+        if (source[i] === '\\' && i + 1 < n) {
+          out.push(' ', source[i + 1] === '\n' ? '\n' : ' ');
+          i += 2;
+          continue;
+        }
+        if (source[i] === '"') {
+          out.push('"');
+          i++;
+          break;
+        }
+        out.push(source[i] === '\n' ? '\n' : ' ');
+        i++;
+      }
+      continue;
+    }
+
+    out.push(ch);
+    i++;
+  }
+
+  return out.join('');
+}
+
 function buildLineStarts(source: string): number[] {
   const starts = [0];
   for (let i = 0; i < source.length; i++) {
@@ -253,10 +303,12 @@ function parseAttributesBefore(
       idx--;
       continue;
     }
-    if (trimmed.startsWith('#[') && trimmed.endsWith(']')) {
-      rawAttrs.unshift(trimmed);
-      const inner = trimmed.slice(2, -1).trim();
-      attrs.unshift(inner);
+    const attrMatches = [...trimmed.matchAll(/#\[([^\]]+)\]/g)];
+    if (attrMatches.length > 0 && trimmed.replace(/#\[[^\]]+\]/g, '').trim() === '') {
+      for (let k = attrMatches.length - 1; k >= 0; k--) {
+        rawAttrs.unshift(attrMatches[k][0]);
+        attrs.unshift(attrMatches[k][1].trim());
+      }
       idx--;
       continue;
     }
@@ -375,10 +427,16 @@ function parseExternBlocks(
     if (closeIdx === -1) continue;
     const headerRaw = original.slice(m.index, openIdx).trim();
     const abiMatch = headerRaw.match(/"([^"]+)"/);
+    const abi = abiMatch?.[1];
+    // `extern "Rattle"` is the Rattle ABI itself, not an unchecked foreign FFI block.
+    if (abi?.toLowerCase() === 'rattle') {
+      re.lastIndex = closeIdx + 1;
+      continue;
+    }
     blocks.push({
       startLine: offsetToLine(m.index, lineStarts),
       endLine: offsetToLine(closeIdx, lineStarts),
-      abi: abiMatch?.[1],
+      abi,
       raw: original.slice(m.index, closeIdx + 1),
       startOffset: m.index,
       endOffset: closeIdx,
@@ -438,6 +496,71 @@ function parseUnsafeImpls(
     re.lastIndex = openIdx + 1;
   }
   return impls;
+}
+
+function stripBalancedAngles(text: string): string {
+  let out = '';
+  let depth = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '<') {
+      depth++;
+    } else if (ch === '>') {
+      depth = Math.max(0, depth - 1);
+    } else if (depth === 0) {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+interface ContainerScope {
+  label: string;
+  startOffset: number;
+  endOffset: number;
+}
+
+function parseContainerScopes(cleaned: string, original: string): ContainerScope[] {
+  const scopes: ContainerScope[] = [];
+  const re = /(?:^|[^\w])(?:pub(?:\([^)]*\))?\s+)?(?:unsafe\s+)?(impl|trait|mod)\b/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(cleaned)) !== null) {
+    const kw = m[1];
+    const kwOffset = m.index + m[0].lastIndexOf(kw);
+    const openIdx = cleaned.indexOf('{', kwOffset);
+    if (openIdx === -1) continue;
+    const headerClean = cleaned.slice(kwOffset, openIdx);
+    // Reject declarations ending in `;` or assignment expressions like `let x = ...`
+    if (headerClean.includes(';') || headerClean.includes('=')) continue;
+    const closeIdx = findMatchingBrace(cleaned, openIdx);
+    if (closeIdx === -1) continue;
+
+    const headerRaw = original.slice(kwOffset, openIdx).replace(/\s+/g, ' ').trim();
+    let label = '';
+    if (kw === 'mod') {
+      const modMatch = headerRaw.match(/^mod\s+([a-zA-Z_][\w]*)$/);
+      if (!modMatch) continue;
+      label = modMatch[1];
+    } else if (kw === 'trait') {
+      const traitMatch = headerRaw.match(/^trait\s+([a-zA-Z_][\w]*)/);
+      if (!traitMatch) continue;
+      label = traitMatch[1];
+    } else {
+      // impl<...> [Trait for] Type [where ...]
+      const body = stripBalancedAngles(headerRaw.replace(/^impl\b/, ''))
+        .replace(/\s+where\b.*$/, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+      const forMatch = body.match(/^(.+?)\s+for\s+(.+)$/);
+      label = forMatch ? `${forMatch[1].trim()} for ${forMatch[2].trim()}` : body;
+    }
+
+    if (label) {
+      scopes.push({ label, startOffset: openIdx, endOffset: closeIdx });
+    }
+  }
+  scopes.sort((a, b) => a.startOffset - b.startOffset);
+  return scopes;
 }
 
 function parseUnsafeBlocks(
@@ -509,6 +632,7 @@ export function parseSource(filename: string, source: string): ParsedFile {
   const externBlocksWithOffsets = parseExternBlocks(cleaned, source, lineStarts);
   const unsafeImplsWithOffsets = parseUnsafeImpls(cleaned, source, lineStarts);
   const unsafeBlocks = parseUnsafeBlocks(cleaned, source, lineStarts);
+  const containerScopes = parseContainerScopes(cleaned, source);
 
   // Function declarations
   const functions: ParsedFunction[] = [];
@@ -644,8 +768,16 @@ export function parseSource(filename: string, source: string): ParsedFile {
     const effectiveNeverPanics = (hasCrateNeverPanics || hasNeverPanicsAttr) && !hasPartial;
     const hasAlwaysIo = clauses.some((c) => c.kind === 'always' && c.isIo);
 
+    const enclosing = containerScopes
+      .filter((s) => fnStartOffset > s.startOffset && fnStartOffset < s.endOffset)
+      .map((s) => s.label);
+    const container = enclosing.length > 0 ? enclosing.join('::') : undefined;
+    const qualifiedName = container ? `${container}::${name}` : name;
+
     functions.push({
       name,
+      container,
+      qualifiedName,
       line: fnLine,
       signatureLineEnd,
       bodyStartLine,
