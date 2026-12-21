@@ -54,8 +54,10 @@ jobs:
           pub fn check(x: u32) -> u32 { x }
           EOF
 
-          node bin/rattle-lens.mjs "$TMPDIR_CI/before.rt" --format markdown | grep -q "rattle-lens Audit"
-          node bin/rattle-lens.mjs "$TMPDIR_CI/before.rt" --format sarif | node -e "const d = JSON.parse(require('fs').readFileSync(0,'utf8')); if (d.version !== '2.1.0') process.exit(1);"
+          MD_OUT="$(node bin/rattle-lens.mjs "$TMPDIR_CI/before.rt" --format markdown)"
+          printf '%s\n' "$MD_OUT" | grep -q "rattle-lens Repository Audit"
+          SARIF_OUT="$(node bin/rattle-lens.mjs "$TMPDIR_CI/before.rt" --format sarif)"
+          printf '%s\n' "$SARIF_OUT" | node -e "const d = JSON.parse(require('fs').readFileSync(0,'utf8')); if (d.version !== '2.1.0') process.exit(1);"
           set +e
           node bin/rattle-lens.mjs --diff-files "$TMPDIR_CI/before.rt" "$TMPDIR_CI/after.rt" --fail-on critical > /dev/null
           DIFF_EXIT=$?
@@ -64,7 +66,5 @@ jobs:
 
           echo '{"tool_input":{"file_path":"README.md"}}' | node bin/rattle-lens.mjs --hook --fail-on high
 
-          printf '%s\n' \
-            '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
-            | node bin/rattle-lens.mjs --mcp \
-            | grep -q "diff_rattle_contracts"
+          MCP_OUT="$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | node bin/rattle-lens.mjs --mcp)"
+          printf '%s\n' "$MCP_OUT" | grep -q "diff_rattle_contracts"
