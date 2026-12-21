@@ -2,11 +2,12 @@ import { existsSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { auditFile, auditFiles } from './core/analyzer';
+import { diffRepoFiles } from './core/diff';
 import type { Severity } from './core/types';
 import { collectFiles } from './fs-scan';
 
 const SERVER_NAME = 'rattle-lens';
-const SERVER_VERSION = '0.2.0';
+const SERVER_VERSION = '0.3.0';
 const DEFAULT_PROTOCOL_VERSION = '2024-11-05';
 
 type JsonRpcId = string | number | null;
@@ -77,6 +78,34 @@ const TOOL_DEFINITIONS = [
         },
       },
       required: ['source'],
+    },
+  },
+  {
+    name: 'diff_rattle_contracts',
+    description:
+      'Compare before/after Rattle (.rt, .rs), BUILD.bazel, or .antt source text for contract regressions (deleted ensures, dropped #[total]/#[never_panics], stricter requires, new trust bypasses, or modified clauses needing human review).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        before_source: {
+          type: 'string',
+          description: 'Baseline source code text.',
+        },
+        after_source: {
+          type: 'string',
+          description: 'Updated source code text.',
+        },
+        filename: {
+          type: 'string',
+          description: 'Optional logical filename (defaults to snippet.rt).',
+        },
+        fail_on: {
+          type: 'string',
+          enum: ['critical', 'high', 'medium', 'none'],
+          description: 'Severity threshold for passed_threshold check. Defaults to high.',
+        },
+      },
+      required: ['before_source', 'after_source'],
     },
   },
 ];
@@ -237,6 +266,43 @@ function handleToolCall(name: string, args: Record<string, unknown>): Record<str
     }
 
     return textResult(lines.join('\n').trim());
+  }
+
+  if (name === 'diff_rattle_contracts') {
+    const beforeSource = args.before_source;
+    const afterSource = args.after_source;
+    if (typeof beforeSource !== 'string' || typeof afterSource !== 'string') {
+      return textResult('Invalid arguments: "before_source" and "after_source" must be strings.', true);
+    }
+    const filename =
+      typeof args.filename === 'string' && args.filename.trim()
+        ? args.filename.trim()
+        : 'snippet.rt';
+    const failOnRaw = args.fail_on;
+    const failOn: FailOn =
+      failOnRaw === 'critical' ||
+      failOnRaw === 'high' ||
+      failOnRaw === 'medium' ||
+      failOnRaw === 'none'
+        ? failOnRaw
+        : 'high';
+
+    const diff = diffRepoFiles([{ filename, beforeSource, afterSource }], 'before', 'after');
+    const failed = meetsThreshold(failOn, diff);
+    const payload = {
+      filename,
+      critical: diff.critical,
+      high: diff.high,
+      medium: diff.medium,
+      strengthened: diff.strengthened,
+      total_regressions: diff.totalRegressions,
+      fail_on: failOn,
+      passed_threshold: !failed,
+      items: diff.files[0]?.items ?? [],
+      markdown: diff.markdown,
+      ai_fix_prompt: diff.fixPrompt,
+    };
+    return textResult(JSON.stringify(payload, null, 2));
   }
 
   return textResult(`Unknown tool "${name}".`, true);

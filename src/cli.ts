@@ -1,11 +1,14 @@
-import { existsSync, readFileSync, statSync } from 'node:fs';
-import { basename, resolve } from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { existsSync, lstatSync, readFileSync, readlinkSync, statSync } from 'node:fs';
+import { basename, dirname, posix, resolve } from 'node:path';
 import { auditFile, auditFiles } from './core/analyzer';
+import { diffRepoFiles } from './core/diff';
+import { buildSarifReport } from './core/sarif';
 import type { Severity } from './core/types';
 import { collectFiles, isTargetFile } from './fs-scan';
 import { startMcpServer } from './mcp';
 
-const VERSION = '0.2.0';
+const VERSION = '0.3.0';
 
 function printHelp(): void {
   console.log(`rattle-lens v${VERSION}
@@ -13,14 +16,18 @@ Static contract visualizer, MCP server & threat-model auditor for Anthropic's Ra
 
 Usage:
   rattle-lens <file-or-dir> [options]
+  rattle-lens --diff <git-ref|base..head> [options]
+  rattle-lens --diff-files <before> <after> [options]
   rattle-lens --mcp
   rattle-lens --hook [--fail-on critical|high|medium]
 
 Options:
-  --format <text|json|markdown|prompt>
-                                  Output format (default: text)
+  --format <text|json|markdown|prompt|sarif>
+                                  Output format (default: text; sarif is for full audits)
   --fail-on <critical|high|medium|none>
                                   Exit with code 1 if findings meet threshold (default: none; high in --hook)
+  --diff <ref|base..head>         Compare changed Rattle/Bazel/AnTT contracts against a git ref or range
+  --diff-files <before> <after>   Compare two local files for contract regressions
   --mcp                           Run stdio MCP server (JSON-RPC 2.0, zero dependencies)
   --hook                          Run Claude Code PostToolUse hook reading JSON from stdin (exits 2 on block)
   --help, -h                      Show this help message
@@ -29,11 +36,13 @@ Options:
 Note: Static analysis based on anthropics/rattle THREAT_MODEL docs, not an AnTT proof check.`);
 }
 
-type Format = 'text' | 'json' | 'markdown' | 'prompt';
+type Format = 'text' | 'json' | 'markdown' | 'prompt' | 'sarif';
 type FailOn = Severity | 'none';
 
 interface CliOptions {
   target?: string;
+  diffRef?: string;
+  diffFiles?: [string, string];
   format: Format;
   failOn?: FailOn;
   mcp: boolean;
@@ -44,6 +53,8 @@ interface CliOptions {
 
 function parseArgs(argv: string[]): CliOptions {
   let target: string | undefined;
+  let diffRef: string | undefined;
+  let diffFiles: [string, string] | undefined;
   let format: Format = 'text';
   let failOn: FailOn | undefined;
   let mcp = false;
@@ -61,10 +72,23 @@ function parseArgs(argv: string[]): CliOptions {
       mcp = true;
     } else if (arg === '--hook') {
       hook = true;
+    } else if (arg === '--diff') {
+      const val = argv[++i];
+      if (!val || val.startsWith('-')) {
+        throw new Error('Expected a git ref or range after --diff (e.g. main or HEAD~1..HEAD).');
+      }
+      diffRef = val;
+    } else if (arg === '--diff-files') {
+      const before = argv[++i];
+      const after = argv[++i];
+      if (!before || !after) {
+        throw new Error('Expected two file paths after --diff-files <before> <after>.');
+      }
+      diffFiles = [before, after];
     } else if (arg === '--format') {
       const val = argv[++i];
-      if (val !== 'text' && val !== 'json' && val !== 'markdown' && val !== 'prompt') {
-        throw new Error(`Invalid --format value "${val}". Expected text, json, markdown, or prompt.`);
+      if (val !== 'text' && val !== 'json' && val !== 'markdown' && val !== 'prompt' && val !== 'sarif') {
+        throw new Error(`Invalid --format value "${val}". Expected text, json, markdown, prompt, or sarif.`);
       }
       format = val;
     } else if (arg === '--fail-on') {
@@ -82,7 +106,7 @@ function parseArgs(argv: string[]): CliOptions {
     }
   }
 
-  return { target, format, failOn, mcp, hook, help, version };
+  return { target, diffRef, diffFiles, format, failOn, mcp, hook, help, version };
 }
 
 function shouldFail(failOn: FailOn, counts: { critical: number; high: number; medium: number }): boolean {
@@ -163,6 +187,177 @@ function runHook(failOn: FailOn): void {
   process.exitCode = 2;
 }
 
+function gitShowFile(repoRoot: string, ref: string, relPath: string): string | null {
+  try {
+    return execFileSync('git', ['show', `${ref}:${relPath}`], {
+      cwd: repoRoot,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      maxBuffer: 16 * 1024 * 1024,
+    });
+  } catch {
+    return null;
+  }
+}
+
+function readWorkingFile(repoRoot: string, relPath: string): string | null {
+  const full = resolve(repoRoot, relPath);
+  if (!existsSync(full)) return null;
+  try {
+    const st = lstatSync(full);
+    if (st.isSymbolicLink()) {
+      const targetRel = readlinkSync(full);
+      const targetAbs = resolve(dirname(full), targetRel);
+      if (existsSync(targetAbs) && statSync(targetAbs).isFile()) {
+        return readFileSync(targetAbs, 'utf8');
+      }
+      return null;
+    }
+    return st.isFile() ? readFileSync(full, 'utf8') : null;
+  } catch {
+    return null;
+  }
+}
+
+function collectGitDiffPairs(diffRef: string): {
+  baseLabel: string;
+  headLabel: string;
+  pairs: Array<{ filename: string; beforeSource: string | null; afterSource: string | null }>;
+} {
+  const repoRoot = execFileSync('git', ['rev-parse', '--show-toplevel'], {
+    encoding: 'utf8',
+  }).trim();
+
+  const rangeMatch = diffRef.match(/^([^.]+)\.\.(.+)$/);
+  const baseRef = rangeMatch ? rangeMatch[1] : diffRef;
+  const headRef = rangeMatch ? rangeMatch[2] : null;
+
+  const diffArgs = headRef
+    ? ['diff', '--name-status', '-z', baseRef, headRef]
+    : ['diff', '--name-status', '-z', baseRef];
+  const rawDiff = execFileSync('git', diffArgs, {
+    cwd: repoRoot,
+    encoding: 'utf8',
+    maxBuffer: 16 * 1024 * 1024,
+  });
+
+  const tokens = rawDiff.split('\0').filter((t) => t.length > 0);
+  const changedPaths = new Set<string>();
+  const pathMeta = new Map<string, { beforePath: string | null; afterPath: string | null }>();
+
+  let i = 0;
+  while (i < tokens.length) {
+    const status = tokens[i++];
+    const code = status[0];
+    if (code === 'R' || code === 'C') {
+      const oldPath = tokens[i++];
+      const newPath = tokens[i++];
+      if (newPath) {
+        changedPaths.add(newPath);
+        pathMeta.set(newPath, { beforePath: code === 'R' ? oldPath : null, afterPath: newPath });
+      }
+    } else {
+      const p = tokens[i++];
+      if (p) {
+        changedPaths.add(p);
+        pathMeta.set(p, {
+          beforePath: code === 'A' ? null : p,
+          afterPath: code === 'D' ? null : p,
+        });
+      }
+    }
+  }
+
+  // Detect tracked Rattle/Bazel/AnTT symlinks whose targets were modified
+  const symlinksRaw = execFileSync('git', ['ls-files', '-s', '-z'], {
+    cwd: repoRoot,
+    encoding: 'utf8',
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  for (const entry of symlinksRaw.split('\0')) {
+    if (!entry.startsWith('120000 ')) continue;
+    const tab = entry.indexOf('\t');
+    if (tab === -1) continue;
+    const linkPath = entry.slice(tab + 1);
+    if (!isTargetFile(basename(linkPath))) continue;
+    if (changedPaths.has(linkPath)) continue;
+
+    const targetRaw = headRef
+      ? gitShowFile(repoRoot, headRef, linkPath)?.trim() ?? null
+      : (() => {
+          try {
+            const full = resolve(repoRoot, linkPath);
+            return lstatSync(full).isSymbolicLink() ? readlinkSync(full).trim() : null;
+          } catch {
+            return null;
+          }
+        })();
+    if (!targetRaw) continue;
+    const resolvedTarget = posix.normalize(posix.join(posix.dirname(linkPath), targetRaw));
+    if (changedPaths.has(resolvedTarget)) {
+      changedPaths.add(linkPath);
+      pathMeta.set(linkPath, { beforePath: resolvedTarget, afterPath: resolvedTarget });
+    }
+  }
+
+  const pairs: Array<{ filename: string; beforeSource: string | null; afterSource: string | null }> = [];
+  for (const relPath of [...changedPaths].sort()) {
+    if (!isTargetFile(basename(relPath))) continue;
+    const meta = pathMeta.get(relPath)!;
+    const beforeSource = meta.beforePath ? gitShowFile(repoRoot, baseRef, meta.beforePath) : null;
+    const afterSource = meta.afterPath
+      ? headRef
+        ? gitShowFile(repoRoot, headRef, meta.afterPath)
+        : readWorkingFile(repoRoot, meta.afterPath)
+      : null;
+    pairs.push({ filename: relPath, beforeSource, afterSource });
+  }
+
+  return {
+    baseLabel: baseRef,
+    headLabel: headRef ?? 'working tree',
+    pairs,
+  };
+}
+
+function outputDiff(
+  diff: ReturnType<typeof diffRepoFiles>,
+  format: Format,
+  failOn: FailOn
+): void {
+  if (format === 'sarif') {
+    throw new Error('--format sarif is only supported for full audits, not --diff/--diff-files.');
+  }
+  if (format === 'json') {
+    console.log(JSON.stringify(diff, null, 2));
+  } else if (format === 'markdown') {
+    console.log(diff.markdown);
+  } else if (format === 'prompt') {
+    console.log(diff.fixPrompt);
+  } else {
+    console.log(
+      `rattle-lens v${VERSION} diff (${diff.baseLabel} -> ${diff.headLabel}) — ${diff.files.length} file(s) | Critical: ${diff.critical}, High: ${diff.high}, Medium: ${diff.medium}, Strengthened: ${diff.strengthened}`
+    );
+    for (const f of diff.files) {
+      if (f.items.length === 0) {
+        console.log(`\n${f.filename} (${f.status}) — no contract changes`);
+        continue;
+      }
+      console.log(`\n${f.filename} (${f.status})`);
+      for (const item of f.items) {
+        const loc = item.line ? ` L${item.line}` : '';
+        console.log(`  [${item.severity.toUpperCase()}] ${item.kind}${loc}: ${item.message}`);
+      }
+    }
+    console.log(
+      '\nNote: Heuristic diff checks contract text/guarantees/findings; semantic equivalence requires human review and Rattle verdict.'
+    );
+  }
+  if (shouldFail(failOn, diff)) {
+    process.exitCode = 1;
+  }
+}
+
 function main(): void {
   try {
     const opts = parseArgs(process.argv.slice(2));
@@ -180,6 +375,24 @@ function main(): void {
     }
     if (opts.hook) {
       runHook(opts.failOn ?? 'high');
+      return;
+    }
+    if (opts.diffFiles) {
+      const [beforePath, afterPath] = opts.diffFiles;
+      const beforeSource = readFileSync(resolve(process.cwd(), beforePath), 'utf8');
+      const afterSource = readFileSync(resolve(process.cwd(), afterPath), 'utf8');
+      const diff = diffRepoFiles(
+        [{ filename: basename(afterPath), beforeSource, afterSource }],
+        beforePath,
+        afterPath
+      );
+      outputDiff(diff, opts.format, opts.failOn ?? 'none');
+      return;
+    }
+    if (opts.diffRef) {
+      const { baseLabel, headLabel, pairs } = collectGitDiffPairs(opts.diffRef);
+      const diff = diffRepoFiles(pairs, baseLabel, headLabel);
+      outputDiff(diff, opts.format, opts.failOn ?? 'none');
       return;
     }
     if (!opts.target) {
@@ -204,6 +417,8 @@ function main(): void {
 
     if (opts.format === 'json') {
       console.log(JSON.stringify(result, null, 2));
+    } else if (opts.format === 'sarif') {
+      console.log(JSON.stringify(buildSarifReport(result, VERSION), null, 2));
     } else if (opts.format === 'markdown') {
       console.log(result.markdown);
     } else if (opts.format === 'prompt') {

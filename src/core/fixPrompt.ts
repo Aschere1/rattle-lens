@@ -23,7 +23,7 @@ export function buildAiFixPrompt(result: AuditResult): string {
   }
 
   const lines: string[] = [
-    `Fix the Rattle trust-boundary findings in \`${file.filename}\` reported by \`rattle-lens\` v0.2.0.`,
+    `Fix the Rattle trust-boundary findings in \`${file.filename}\` reported by \`rattle-lens\` v0.3.0.`,
     '',
     `Current score: \`${metrics.score}/100\` (Grade ${metrics.grade}) — Critical: ${metrics.critical}, High: ${metrics.high}, Medium: ${metrics.medium}.`,
     '',

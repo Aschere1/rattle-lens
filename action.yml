@@ -14,9 +14,13 @@ inputs:
     required: false
     default: 'critical'
   format:
-    description: 'Output format: markdown, text, or json'
+    description: 'Output format: markdown, sarif, text, json, or prompt'
     required: false
     default: 'markdown'
+  diff-base:
+    description: 'Optional git base ref (e.g. origin/main) to run contract regression diff'
+    required: false
+    default: ''
 
 runs:
   using: 'composite'
@@ -29,11 +33,16 @@ runs:
     - name: Run rattle-lens audit
       shell: bash
       run: |
-        REPORT=$(node "${{ github.action_path }}/bin/rattle-lens.mjs" "${{ inputs.path }}" --format "${{ inputs.format }}" --fail-on "${{ inputs.fail-on }}") && STATUS=0 || STATUS=$?
+        if [ -n "${{ inputs.diff-base }}" ]; then
+          ARGS=("--diff" "${{ inputs.diff-base }}" "--format" "${{ inputs.format }}" "--fail-on" "${{ inputs.fail-on }}")
+        else
+          ARGS=("${{ inputs.path }}" "--format" "${{ inputs.format }}" "--fail-on" "${{ inputs.fail-on }}")
+        fi
+        REPORT=$(node "${{ github.action_path }}/bin/rattle-lens.mjs" "${ARGS[@]}") && STATUS=0 || STATUS=$?
         echo "$REPORT"
         if [ "${{ inputs.format }}" = "markdown" ]; then
           echo "$REPORT" >> "$GITHUB_STEP_SUMMARY"
-        else
+        elif [ "${{ inputs.format }}" != "sarif" ]; then
           {
             echo '```'
             echo "$REPORT"

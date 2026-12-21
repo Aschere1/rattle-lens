@@ -42,7 +42,7 @@ function runMcpSession(messages: Array<Record<string, unknown>>): Promise<Array<
 }
 
 describe('MCP server (--mcp)', () => {
-  it('handles initialize, tools/list, all 3 tool calls, and unknown method over stdio', async () => {
+  it('handles initialize, tools/list, all 4 tool calls, and unknown method over stdio', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'rattle-lens-mcp-'));
     try {
       const sampleFile = join(dir, 'cheat.rt');
@@ -104,22 +104,37 @@ describe('MCP server (--mcp)', () => {
         {
           jsonrpc: '2.0',
           id: 6,
+          method: 'tools/call',
+          params: {
+            name: 'diff_rattle_contracts',
+            arguments: {
+              filename: 'ledger.rt',
+              before_source: '#[total]\npub fn debit(b: u64) -> u64 ensures { result <= b } { b }',
+              after_source: 'pub fn debit(b: u64) -> u64 requires { b > 0 } { b }',
+              fail_on: 'high',
+            },
+          },
+        },
+        {
+          jsonrpc: '2.0',
+          id: 7,
           method: 'nonexistent/method',
         },
       ]);
 
-      // Notifications must not emit a reply: 6 ids sent -> 6 responses
-      expect(responses).toHaveLength(6);
+      // Notifications must not emit a reply: 7 ids sent -> 7 responses
+      expect(responses).toHaveLength(7);
 
       const initRes = responses.find((r) => r.id === 1)?.result as Record<string, unknown>;
       expect(initRes.protocolVersion).toBe('2024-11-05');
-      expect((initRes.serverInfo as Record<string, string>).version).toBe('0.2.0');
+      expect((initRes.serverInfo as Record<string, string>).version).toBe('0.3.0');
 
       const listRes = responses.find((r) => r.id === 2)?.result as { tools: Array<{ name: string }> };
       expect(listRes.tools.map((t) => t.name)).toEqual([
         'audit_rattle_code',
         'audit_rattle_path',
         'humanize_rattle_contracts',
+        'diff_rattle_contracts',
       ]);
 
       const auditCodeContent = (
@@ -142,7 +157,16 @@ describe('MCP server (--mcp)', () => {
       expect(pathJson.passed_threshold).toBe(false);
       expect(pathJson.critical).toBe(1);
 
-      const errRes = responses.find((r) => r.id === 6)?.error as { code: number };
+      const diffContent = (
+        (responses.find((r) => r.id === 6)?.result as { content: Array<{ text: string }> }).content[0].text
+      );
+      const diffJson = JSON.parse(diffContent);
+      expect(diffJson.passed_threshold).toBe(false);
+      expect(diffJson.critical).toBe(1);
+      expect(diffJson.high).toBe(2);
+      expect(diffJson.ai_fix_prompt).toContain('ENSURES_REMOVED');
+
+      const errRes = responses.find((r) => r.id === 7)?.error as { code: number };
       expect(errRes.code).toBe(-32601);
     } finally {
       rmSync(dir, { recursive: true, force: true });

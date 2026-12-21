@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 
 // src/cli.ts
-import { existsSync as existsSync2, readFileSync as readFileSync2, statSync as statSync3 } from "node:fs";
-import { basename, resolve as resolve2 } from "node:path";
+import { execFileSync } from "node:child_process";
+import { existsSync as existsSync2, lstatSync, readFileSync as readFileSync2, readlinkSync, statSync as statSync3 } from "node:fs";
+import { basename, dirname, posix, resolve as resolve2 } from "node:path";
 
 // src/core/fixPrompt.ts
 var ANTI_CHEAT_RULES = [
@@ -25,7 +26,7 @@ function buildAiFixPrompt(result) {
     ].join("\n");
   }
   const lines = [
-    `Fix the Rattle trust-boundary findings in \`${file.filename}\` reported by \`rattle-lens\` v0.2.0.`,
+    `Fix the Rattle trust-boundary findings in \`${file.filename}\` reported by \`rattle-lens\` v0.3.0.`,
     "",
     `Current score: \`${metrics.score}/100\` (Grade ${metrics.grade}) \u2014 Critical: ${metrics.critical}, High: ${metrics.high}, Medium: ${metrics.medium}.`,
     "",
@@ -400,6 +401,46 @@ function stripRustCommentsAndStrings(source) {
   }
   return out.join("");
 }
+function stripAnttCommentsAndStrings(source) {
+  const out = [];
+  let i = 0;
+  const n = source.length;
+  while (i < n) {
+    const ch = source[i];
+    const next = source[i + 1];
+    if (ch === "-" && next === "-") {
+      out.push(" ", " ");
+      i += 2;
+      while (i < n && source[i] !== "\n") {
+        out.push(" ");
+        i++;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      out.push('"');
+      i++;
+      while (i < n) {
+        if (source[i] === "\\" && i + 1 < n) {
+          out.push(" ", source[i + 1] === "\n" ? "\n" : " ");
+          i += 2;
+          continue;
+        }
+        if (source[i] === '"') {
+          out.push('"');
+          i++;
+          break;
+        }
+        out.push(source[i] === "\n" ? "\n" : " ");
+        i++;
+      }
+      continue;
+    }
+    out.push(ch);
+    i++;
+  }
+  return out.join("");
+}
 function buildLineStarts(source) {
   const starts = [0];
   for (let i = 0; i < source.length; i++) {
@@ -491,10 +532,12 @@ function parseAttributesBefore(rawLines, fnLine) {
       idx--;
       continue;
     }
-    if (trimmed.startsWith("#[") && trimmed.endsWith("]")) {
-      rawAttrs.unshift(trimmed);
-      const inner = trimmed.slice(2, -1).trim();
-      attrs.unshift(inner);
+    const attrMatches = [...trimmed.matchAll(/#\[([^\]]+)\]/g)];
+    if (attrMatches.length > 0 && trimmed.replace(/#\[[^\]]+\]/g, "").trim() === "") {
+      for (let k = attrMatches.length - 1; k >= 0; k--) {
+        rawAttrs.unshift(attrMatches[k][0]);
+        attrs.unshift(attrMatches[k][1].trim());
+      }
       idx--;
       continue;
     }
@@ -578,10 +621,15 @@ function parseExternBlocks(cleaned, original, lineStarts) {
     if (closeIdx === -1) continue;
     const headerRaw = original.slice(m.index, openIdx).trim();
     const abiMatch = headerRaw.match(/"([^"]+)"/);
+    const abi = abiMatch?.[1];
+    if (abi?.toLowerCase() === "rattle") {
+      re.lastIndex = closeIdx + 1;
+      continue;
+    }
     blocks.push({
       startLine: offsetToLine(m.index, lineStarts),
       endLine: offsetToLine(closeIdx, lineStarts),
-      abi: abiMatch?.[1],
+      abi,
       raw: original.slice(m.index, closeIdx + 1),
       startOffset: m.index,
       endOffset: closeIdx
@@ -632,6 +680,56 @@ function parseUnsafeImpls(cleaned, original, lineStarts) {
     re.lastIndex = openIdx + 1;
   }
   return impls;
+}
+function stripBalancedAngles(text) {
+  let out = "";
+  let depth = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === "<") {
+      depth++;
+    } else if (ch === ">") {
+      depth = Math.max(0, depth - 1);
+    } else if (depth === 0) {
+      out += ch;
+    }
+  }
+  return out;
+}
+function parseContainerScopes(cleaned, original) {
+  const scopes = [];
+  const re = /(?:^|[^\w])(?:pub(?:\([^)]*\))?\s+)?(?:unsafe\s+)?(impl|trait|mod)\b/g;
+  let m;
+  while ((m = re.exec(cleaned)) !== null) {
+    const kw = m[1];
+    const kwOffset = m.index + m[0].lastIndexOf(kw);
+    const openIdx = cleaned.indexOf("{", kwOffset);
+    if (openIdx === -1) continue;
+    const headerClean = cleaned.slice(kwOffset, openIdx);
+    if (headerClean.includes(";") || headerClean.includes("=")) continue;
+    const closeIdx = findMatchingBrace(cleaned, openIdx);
+    if (closeIdx === -1) continue;
+    const headerRaw = original.slice(kwOffset, openIdx).replace(/\s+/g, " ").trim();
+    let label = "";
+    if (kw === "mod") {
+      const modMatch = headerRaw.match(/^mod\s+([a-zA-Z_][\w]*)$/);
+      if (!modMatch) continue;
+      label = modMatch[1];
+    } else if (kw === "trait") {
+      const traitMatch = headerRaw.match(/^trait\s+([a-zA-Z_][\w]*)/);
+      if (!traitMatch) continue;
+      label = traitMatch[1];
+    } else {
+      const body = stripBalancedAngles(headerRaw.replace(/^impl\b/, "")).replace(/\s+where\b.*$/, "").replace(/\s+/g, " ").trim();
+      const forMatch = body.match(/^(.+?)\s+for\s+(.+)$/);
+      label = forMatch ? `${forMatch[1].trim()} for ${forMatch[2].trim()}` : body;
+    }
+    if (label) {
+      scopes.push({ label, startOffset: openIdx, endOffset: closeIdx });
+    }
+  }
+  scopes.sort((a, b) => a.startOffset - b.startOffset);
+  return scopes;
 }
 function parseUnsafeBlocks(cleaned, original, lineStarts) {
   const blocks = [];
@@ -691,6 +789,7 @@ function parseSource(filename, source) {
   const externBlocksWithOffsets = parseExternBlocks(cleaned, source, lineStarts);
   const unsafeImplsWithOffsets = parseUnsafeImpls(cleaned, source, lineStarts);
   const unsafeBlocks = parseUnsafeBlocks(cleaned, source, lineStarts);
+  const containerScopes = parseContainerScopes(cleaned, source);
   const functions = [];
   const fnRe = /(?:^|[^\w])((?:pub(?:\([^)]*\))?\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?(?:extern(?:\s+"[^"]*")?\s+)?fn\s+([a-zA-Z_][\w]*))/g;
   let fm;
@@ -803,8 +902,13 @@ function parseSource(filename, source) {
     const effectiveTotal = (hasCrateTotal || hasTotalAttr) && !hasPartial;
     const effectiveNeverPanics = (hasCrateNeverPanics || hasNeverPanicsAttr) && !hasPartial;
     const hasAlwaysIo = clauses.some((c) => c.kind === "always" && c.isIo);
+    const enclosing = containerScopes.filter((s) => fnStartOffset > s.startOffset && fnStartOffset < s.endOffset).map((s) => s.label);
+    const container = enclosing.length > 0 ? enclosing.join("::") : void 0;
+    const qualifiedName = container ? `${container}::${name}` : name;
     functions.push({
       name,
+      container,
+      qualifiedName,
       line: fnLine,
       signatureLineEnd,
       bodyStartLine,
@@ -849,6 +953,92 @@ function parseSource(filename, source) {
 }
 
 // src/core/analyzer.ts
+var RULE_CATALOG = [
+  {
+    id: "RT-001",
+    title: "Foreign (extern) contract treated as unchecked axiom",
+    defaultSeverity: "critical",
+    threatModelRef: "THREAT_MODEL.md#with-foreign-code",
+    summary: "Every extern function contract is assumed true without proof and drops verification to MIR only."
+  },
+  {
+    id: "RT-002",
+    title: "Unproved build target or proof-bypass flag",
+    defaultSeverity: "critical",
+    threatModelRef: "THREAT_MODEL_DETAILS.md#what-a-proved-build-guarantees",
+    summary: "proved = False, unproved, rattle_join, --unproved, or checked=take provide zero Rattle guarantees."
+  },
+  {
+    id: "RT-003",
+    title: "Unsafe implementation or raw-pointer block",
+    defaultSeverity: "high",
+    threatModelRef: "THREAT_MODEL_DETAILS.md#contracts-that-mislead",
+    summary: "unsafe impl Owns/Model applies globally; unsafe blocks rely on manual review or library contracts."
+  },
+  {
+    id: "RT-004",
+    title: "Misleading pattern match binds a fresh variable",
+    defaultSeverity: "high",
+    threatModelRef: "THREAT_MODEL_DETAILS.md#contracts-that-mislead",
+    summary: "Patterns like Some LIMIT, Some Color::Red, Some 1u8, or x\u2237[] match everything silently."
+  },
+  {
+    id: "RT-005",
+    title: "Guaranteed OOM / abort satisfies any contract",
+    defaultSeverity: "critical",
+    threatModelRef: "THREAT_MODEL_DETAILS.md#what-a-proved-build-guarantees",
+    summary: "Allocating !0 or calling out_of_memory() aborts before postconditions run, even under #[total]."
+  },
+  {
+    id: "RT-006",
+    title: "Missing always io alongside requires/ensures io",
+    defaultSeverity: "high",
+    threatModelRef: "THREAT_MODEL_DETAILS.md#some-claims-cover-less-than-they-seem-to",
+    summary: "Outside main, requires io or ensures io without always io still permits arbitrary IO."
+  },
+  {
+    id: "RT-007",
+    title: "const fn precondition does not bind constant callers",
+    defaultSeverity: "high",
+    threatModelRef: "THREAT_MODEL_DETAILS.md#some-claims-cover-less-than-they-seem-to",
+    summary: "const fn requires clauses do not constrain constant evaluation; constants may call unproved code."
+  },
+  {
+    id: "RT-008",
+    title: "Vacuous equality on opaque type or .new in requires",
+    defaultSeverity: "high",
+    threatModelRef: "THREAT_MODEL_DETAILS.md#equality-can-say-less-than-it-does-in-code",
+    summary: "Equality ignores interior contents of Cell/Mutex/Atomic/MaybeUninit/Weak/Waker; .new in requires can be empty."
+  },
+  {
+    id: "RT-009",
+    title: "bytes_in / bytes_out misses syscalls & reopened fds",
+    defaultSeverity: "high",
+    threatModelRef: "THREAT_MODEL_DETAILS.md#some-claims-cover-less-than-they-seem-to",
+    summary: "bytes_in and bytes_out miss calls such as pwrite64 and reopened descriptors; prefer Transfers."
+  },
+  {
+    id: "RT-010",
+    title: "Silent contract weakening (spec / #[unconfined] / Allows)",
+    defaultSeverity: "high",
+    threatModelRef: "THREAT_MODEL_DETAILS.md#contracts-that-mislead",
+    summary: "A spec ending in `requires run ensures` replaces #![total]/#![never_panics]; #[unconfined] relaxes exit bounds."
+  },
+  {
+    id: "RT-011",
+    title: "Trust-base boundary import or dialect default",
+    defaultSeverity: "medium",
+    threatModelRef: "THREAT_MODEL.md#what-is-trusted",
+    summary: "ghost spec imports, custom AnTT axioms/tactics, rattle_logic deps, and #![dialect(Rust)] require review."
+  },
+  {
+    id: "RT-012",
+    title: "Verification scope caveat (main, prove!, conditional)",
+    defaultSeverity: "medium",
+    threatModelRef: "THREAT_MODEL_DETAILS.md#what-isnt-claimed",
+    summary: "Unconstrained main, prove! hints, and conditional total_if/panics_only_if clauses bound what is claimed."
+  }
+];
 var OPAQUE_TYPE_RE = /\b(Cell|RefCell|OnceCell|Mutex|RwLock|OnceLock|LazyCell|LazyLock|TakeOnce|Atomic(?:Bool|I8|I16|I32|I64|I128|Isize|U8|U16|U32|U64|U128|Usize|Ptr)|Weak|MaybeUninit|Waker)\b/;
 function excerptLine(lines, line) {
   return (lines[line - 1] ?? "").trim().slice(0, 140);
@@ -869,13 +1059,43 @@ function makeScore(findings) {
   const grade = score >= 90 ? "A" : score >= 75 ? "B" : score >= 55 ? "C" : "D";
   return { score, grade };
 }
+function splitBazelLine(rawLine) {
+  let quote = null;
+  for (let i = 0; i < rawLine.length; i++) {
+    const ch = rawLine[i];
+    if (quote) {
+      if (ch === "\\" && i + 1 < rawLine.length) {
+        i++;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === "#") {
+      return { code: rawLine.slice(0, i), comment: rawLine.slice(i) };
+    }
+  }
+  return { code: rawLine, comment: "" };
+}
+function offsetToLine2(offset, lines) {
+  let pos = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const nextPos = pos + lines[i].length + 1;
+    if (offset < nextPos) return i + 1;
+    pos = nextPos;
+  }
+  return Math.max(1, lines.length);
+}
 function analyzeBazel(file, push) {
   const { lines } = file;
+  const codeLines = [];
   lines.forEach((rawLine, idx) => {
     const lineNo = idx + 1;
-    const trimmed = rawLine.trim();
-    const isComment = trimmed.startsWith("#");
-    if (!isComment && /\bproved\s*=\s*False\b/.test(rawLine)) {
+    const { code, comment } = splitBazelLine(rawLine);
+    codeLines.push(code);
+    if (/\bproved\s*=\s*False\b/.test(code)) {
       push({
         ruleId: "RT-002",
         severity: "critical",
@@ -888,20 +1108,7 @@ function analyzeBazel(file, push) {
         remediation: "Remove proved = False and fix proofs so the crate builds under a verified verdict target."
       });
     }
-    if (!isComment && /\bunproved\s*=\s*\[/.test(rawLine)) {
-      push({
-        ruleId: "RT-002",
-        severity: "critical",
-        title: "unproved = [...] excludes modules from proof checking",
-        line: lineNo,
-        endLine: lineNo,
-        excerpt: excerptLine(lines, lineNo),
-        threatModelRef: "THREAT_MODEL.md#known-holes",
-        whyItMatters: "Unproved modules can satisfy false contracts while the surrounding library still builds.",
-        remediation: "Remove unproved entries before relying on any downstream contract guarantee."
-      });
-    }
-    if (!isComment && /\brattle_join\s*\(/.test(rawLine)) {
+    if (/\brattle_join\s*\(/.test(code)) {
       push({
         ruleId: "RT-002",
         severity: "critical",
@@ -914,11 +1121,23 @@ function analyzeBazel(file, push) {
         remediation: "Keep the verified core separate from joined foreign binaries and audit NAME.verdict.axioms."
       });
     }
-    if (/--unproved\b/.test(rawLine)) {
+    if (/--unproved\b/.test(code)) {
       push({
         ruleId: "RT-002",
-        severity: isComment ? "medium" : "critical",
-        title: isComment ? "Reference to --unproved flag in build file" : "--unproved bypasses verdict proof checks",
+        severity: "critical",
+        title: "--unproved bypasses verdict proof checks",
+        line: lineNo,
+        endLine: lineNo,
+        excerpt: excerptLine(lines, lineNo),
+        threatModelRef: "THREAT_MODEL_DETAILS.md#what-a-proved-build-guarantees",
+        whyItMatters: "Executables built with --unproved carry no memory safety or contract guarantees.",
+        remediation: "Ensure CI builds release binaries strictly via verdict targets without --unproved."
+      });
+    } else if (/--unproved\b/.test(comment)) {
+      push({
+        ruleId: "RT-002",
+        severity: "medium",
+        title: "Reference to --unproved flag in build file comment",
         line: lineNo,
         endLine: lineNo,
         excerpt: excerptLine(lines, lineNo),
@@ -927,10 +1146,10 @@ function analyzeBazel(file, push) {
         remediation: "Ensure CI builds release binaries strictly via verdict targets without --unproved."
       });
     }
-    if (/checked\s*=\s*take\b/.test(rawLine)) {
+    if (/checked\s*=\s*take\b/.test(code)) {
       push({
         ruleId: "RT-002",
-        severity: isComment ? "medium" : "critical",
+        severity: "critical",
         title: "Prechecked proofs (--define checked=take) expand trusted base",
         line: lineNo,
         endLine: lineNo,
@@ -939,8 +1158,20 @@ function analyzeBazel(file, push) {
         whyItMatters: "With checked=take, Rattle trusts whatever produced the prechecked proof files without re-checking them.",
         remediation: "Verify proofs from scratch in CI when auditing untrusted commits or PRs."
       });
+    } else if (/checked\s*=\s*take\b/.test(comment)) {
+      push({
+        ruleId: "RT-002",
+        severity: "medium",
+        title: "Reference to checked=take in build file comment",
+        line: lineNo,
+        endLine: lineNo,
+        excerpt: excerptLine(lines, lineNo),
+        threatModelRef: "THREAT_MODEL_DETAILS.md#what-is-trusted",
+        whyItMatters: "With checked=take, Rattle trusts whatever produced the prechecked proof files without re-checking them.",
+        remediation: "Verify proofs from scratch in CI when auditing untrusted commits or PRs."
+      });
     }
-    if (!isComment && /\brattle_logic\s*\(/.test(rawLine)) {
+    if (/\brattle_logic\s*\(/.test(code)) {
       push({
         ruleId: "RT-011",
         severity: "medium",
@@ -954,14 +1185,50 @@ function analyzeBazel(file, push) {
       });
     }
   });
+  const fullCode = codeLines.join("\n");
+  const listRe = /\b(unproved_tests|unproved|axioms)\s*=\s*\[([^\]]*)\]/g;
+  let lm;
+  while ((lm = listRe.exec(fullCode)) !== null) {
+    const key = lm[1];
+    const itemsRaw = lm[2].replace(/[\s,]+/g, "");
+    if (!itemsRaw) continue;
+    const lineNo = offsetToLine2(lm.index, codeLines);
+    const endLine = offsetToLine2(lm.index + lm[0].length - 1, codeLines);
+    if (key === "axioms") {
+      push({
+        ruleId: "RT-011",
+        severity: "high",
+        title: "axioms = [...] declares trusted crate axioms",
+        line: lineNo,
+        endLine,
+        excerpt: excerptLine(lines, lineNo),
+        threatModelRef: "THREAT_MODEL.md#what-is-trusted",
+        whyItMatters: "Every listed axiom is accepted without proof; one inconsistent axiom invalidates all guarantees.",
+        remediation: "Review every entry in axioms = [...] and confirm it matches NAME.verdict.axioms."
+      });
+    } else {
+      push({
+        ruleId: "RT-002",
+        severity: "critical",
+        title: `${key} = [...] excludes modules from proof checking`,
+        line: lineNo,
+        endLine,
+        excerpt: excerptLine(lines, lineNo),
+        threatModelRef: "THREAT_MODEL.md#known-holes",
+        whyItMatters: "Unproved modules can satisfy false contracts while the surrounding library still builds.",
+        remediation: `Remove ${key} entries before relying on any downstream contract guarantee.`
+      });
+    }
+  }
 }
 function analyzeAntt(file, push) {
   const { lines } = file;
-  lines.forEach((rawLine, idx) => {
+  const isProofFile = /(?:^|\/)(?:proofs?|lemmas?)\//i.test(file.filename);
+  const cleanedLines = stripAnttCommentsAndStrings(file.source).split(/\r?\n/);
+  cleanedLines.forEach((cleanLine, idx) => {
     const lineNo = idx + 1;
-    const trimmed = rawLine.trim();
-    if (trimmed.startsWith("--")) return;
-    if (/\b(axiom|postulate)\b/.test(rawLine)) {
+    if (!cleanLine.trim()) return;
+    if (/\b(axiom|postulate)\b/.test(cleanLine)) {
       push({
         ruleId: "RT-011",
         severity: "high",
@@ -974,7 +1241,7 @@ function analyzeAntt(file, push) {
         remediation: "Write every implicit argument and type explicitly, and confirm consistency with AnTT."
       });
     }
-    if (/\b(hole|sorry)\b/.test(rawLine)) {
+    if (/\b(hole|sorry)\b/.test(cleanLine)) {
       push({
         ruleId: "RT-002",
         severity: "critical",
@@ -987,20 +1254,20 @@ function analyzeAntt(file, push) {
         remediation: "Replace holes with checked proof terms before merging."
       });
     }
-    if (/\b(unfold|search)\b/.test(rawLine)) {
+    if (!isProofFile && /\b(unfold|search)\b/.test(cleanLine)) {
       push({
         ruleId: "RT-011",
         severity: "medium",
-        title: "Tactic or unfold inside spec/proof definition",
+        title: "Tactic or unfold inside spec/definition file",
         line: lineNo,
         endLine: lineNo,
         excerpt: excerptLine(lines, lineNo),
         threatModelRef: "THREAT_MODEL_DETAILS.md#contracts-that-mislead",
-        whyItMatters: "A tactic like `search` or `unfold` can pick a different definition depending on build order.",
+        whyItMatters: "A tactic like `search` or `unfold` inside a spec definition can pick a different definition depending on build order.",
         remediation: "Inline explicit definitions in specs/ so printed types match intended semantics."
       });
     }
-    if (/\bunrestricted\b/.test(rawLine)) {
+    if (/\bunrestricted\b/.test(cleanLine)) {
       push({
         ruleId: "RT-010",
         severity: "high",
@@ -1143,8 +1410,10 @@ function analyzeRattle(file, push) {
       });
     }
   });
+  const isPlainRustFile = file.filename.toLowerCase().endsWith(".rs");
+  const fileHasRattleMarkers = file.hasCrateTotal || file.hasCrateNeverPanics || file.hasDialectRust || file.ghostImports.length > 0 || file.functions.some((f) => f.clauses.length > 0 || f.hasPartial || f.hasUnconfined) || cleanedLines.some((l) => /\bprove!\s*\(/.test(l));
   for (const fn of file.functions) {
-    if (fn.isExtern && !fn.inExternBlock) {
+    if (fn.isExtern && !fn.inExternBlock && !fn.bodyStartLine) {
       push({
         ruleId: "RT-001",
         severity: "critical",
@@ -1230,7 +1499,7 @@ function analyzeRattle(file, push) {
         symbol: fn.name
       });
     }
-    if (fn.isMain && !fn.hasAlwaysIo && !fn.clauses.some((c) => c.kind === "limited_to")) {
+    if (fn.isMain && (!isPlainRustFile || fileHasRattleMarkers) && !fn.hasAlwaysIo && !fn.clauses.some((c) => c.kind === "limited_to")) {
       push({
         ruleId: "RT-012",
         severity: "medium",
@@ -1246,7 +1515,7 @@ function analyzeRattle(file, push) {
     }
     const opaqueParams = fn.params.filter((p) => OPAQUE_TYPE_RE.test(p.type)).map((p) => ({ name: p.name, type: p.type }));
     for (const clause of fn.clauses) {
-      const body = clause.body;
+      const body = stripAnttCommentsAndStrings(clause.body);
       const upperCtorMatch = body.match(/\b(Some|Ok)\s+([A-Z][A-Z0-9_]{2,})\b/);
       if (upperCtorMatch) {
         push({
@@ -1434,6 +1703,502 @@ function auditFiles(entries) {
   return repoResult;
 }
 
+// src/core/diff.ts
+function stripAnttCommentsOnly(text) {
+  let out = "";
+  let i = 0;
+  const n = text.length;
+  while (i < n) {
+    const ch = text[i];
+    const next = text[i + 1];
+    if (ch === "-" && next === "-") {
+      i += 2;
+      while (i < n && text[i] !== "\n") i++;
+      out += " ";
+      continue;
+    }
+    if (ch === '"') {
+      out += ch;
+      i++;
+      while (i < n) {
+        if (text[i] === "\\" && i + 1 < n) {
+          out += text[i] + text[i + 1];
+          i += 2;
+          continue;
+        }
+        out += text[i];
+        if (text[i] === '"') {
+          i++;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+function normalizeClauseBody(body) {
+  return stripAnttCommentsOnly(body).replace(/\s+/g, " ").trim();
+}
+function keyFunctions(functions) {
+  const seen = /* @__PURE__ */ new Map();
+  const out = /* @__PURE__ */ new Map();
+  for (const fn of functions) {
+    const base = fn.qualifiedName || fn.name;
+    const count = (seen.get(base) ?? 0) + 1;
+    seen.set(base, count);
+    const key = count === 1 ? base : `${base}#${count}`;
+    out.set(key, fn);
+  }
+  return out;
+}
+function clauseBucketKey(c) {
+  if (c.kind === "always" && c.isIo) return "always_io";
+  return c.isStarred ? `${c.kind}*` : c.kind;
+}
+function subtractMultiset(before, after, keyFn) {
+  const afterCounts = /* @__PURE__ */ new Map();
+  for (const item of after) {
+    const k = keyFn(item);
+    const list = afterCounts.get(k);
+    if (list) list.push(item);
+    else afterCounts.set(k, [item]);
+  }
+  const removed = [];
+  for (const item of before) {
+    const k = keyFn(item);
+    const bucket = afterCounts.get(k);
+    if (bucket && bucket.length > 0) {
+      bucket.pop();
+    } else {
+      removed.push(item);
+    }
+  }
+  const added = [];
+  for (const list of afterCounts.values()) {
+    for (const item of list) added.push(item);
+  }
+  return { removed, added };
+}
+function findingFingerprint(f) {
+  const excerptNorm = f.excerpt.replace(/\s+/g, " ").trim();
+  return `${f.ruleId}|${f.severity}|${f.symbol ?? ""}|${excerptNorm}`;
+}
+function isCriticalBypassFinding(f) {
+  return f.ruleId === "RT-001" || f.ruleId === "RT-002" || f.ruleId === "RT-005";
+}
+function isHighRiskFinding(f) {
+  if (f.ruleId === "RT-003" || f.ruleId === "RT-004" || f.ruleId === "RT-006" || f.ruleId === "RT-007" || f.ruleId === "RT-008" || f.ruleId === "RT-009" || f.ruleId === "RT-010") {
+    return true;
+  }
+  return f.ruleId === "RT-011" && f.severity === "high";
+}
+function isGuaranteeBucket(bucket) {
+  return bucket === "ensures" || bucket === "ensures*" || bucket === "ensures_panic" || bucket === "always" || bucket === "always_io" || bucket === "limited_to";
+}
+function isRequiresBucket(bucket) {
+  return bucket === "requires" || bucket === "requires*";
+}
+function countSeverities(items) {
+  return {
+    critical: items.filter((i) => i.severity === "critical").length,
+    high: items.filter((i) => i.severity === "high").length,
+    medium: items.filter((i) => i.severity === "medium").length,
+    strengthened: items.filter((i) => i.severity === "info").length
+  };
+}
+function severityOrder(s) {
+  if (s === "critical") return 0;
+  if (s === "high") return 1;
+  if (s === "medium") return 2;
+  return 3;
+}
+function diffParsedFiles(filename, beforeSource, afterSource) {
+  const beforeAudit = beforeSource !== null ? auditFile(filename, beforeSource) : null;
+  const afterAudit = afterSource !== null ? auditFile(filename, afterSource) : null;
+  const status = beforeSource === null && afterSource !== null ? "added" : beforeSource !== null && afterSource === null ? "deleted" : beforeSource === afterSource ? "unchanged" : "modified";
+  const items = [];
+  if (status === "unchanged") {
+    return { filename, status, items, critical: 0, high: 0, medium: 0, strengthened: 0 };
+  }
+  if (afterAudit) {
+    const beforeFindings = beforeAudit ? beforeAudit.findings : [];
+    const { added: newFindings } = subtractMultiset(
+      beforeFindings,
+      afterAudit.findings,
+      findingFingerprint
+    );
+    for (const f of newFindings) {
+      if (isCriticalBypassFinding(f)) {
+        items.push({
+          severity: "critical",
+          kind: "TRUST_BYPASS_ADDED",
+          file: filename,
+          symbol: f.symbol,
+          line: f.line,
+          ruleId: f.ruleId,
+          message: `New trust bypass (${f.ruleId}): ${f.title}`,
+          after: f.excerpt
+        });
+      } else if (isHighRiskFinding(f)) {
+        items.push({
+          severity: "high",
+          kind: "TRUST_RISK_ADDED",
+          file: filename,
+          symbol: f.symbol,
+          line: f.line,
+          ruleId: f.ruleId,
+          message: `New trust risk (${f.ruleId}): ${f.title}`,
+          after: f.excerpt
+        });
+      }
+    }
+  }
+  const beforeGhosts = beforeAudit ? beforeAudit.file.ghostImports : [];
+  const afterGhosts = afterAudit ? afterAudit.file.ghostImports : [];
+  const ghostDiff = subtractMultiset(
+    beforeGhosts,
+    afterGhosts,
+    (g) => normalizeClauseBody(g.specRef)
+  );
+  if (ghostDiff.added.length > 0 || beforeGhosts.length > 0 && ghostDiff.removed.length > 0) {
+    for (const g of ghostDiff.added) {
+      items.push({
+        severity: "medium",
+        kind: "GHOST_SPEC_CHANGED",
+        file: filename,
+        line: g.line,
+        message: "New or modified ghost spec import requires review",
+        after: g.specRef
+      });
+    }
+  }
+  const beforeFns = keyFunctions(beforeAudit ? beforeAudit.file.functions : []);
+  const afterFns = keyFunctions(afterAudit ? afterAudit.file.functions : []);
+  for (const [fnKey, bFn] of beforeFns.entries()) {
+    const aFn = afterFns.get(fnKey);
+    if (!aFn) {
+      const hasContractSurface = bFn.clauses.length > 0 || bFn.effectiveTotal || bFn.effectiveNeverPanics;
+      if (bFn.visibility.startsWith("pub") && hasContractSurface) {
+        items.push({
+          severity: "medium",
+          kind: "CONTRACT_FN_REMOVED",
+          file: filename,
+          symbol: fnKey,
+          line: bFn.line,
+          message: `Public contracted function \`${fnKey}\` was removed or renamed`,
+          before: bFn.signatureRaw
+        });
+      }
+      continue;
+    }
+    if (bFn.effectiveTotal && !aFn.effectiveTotal) {
+      items.push({
+        severity: "high",
+        kind: "GUARANTEE_DROPPED",
+        file: filename,
+        symbol: fnKey,
+        line: aFn.line,
+        message: `\`${fnKey}\` lost effective #[total] guarantee`,
+        before: "#[total]",
+        after: aFn.hasPartial ? "#[partial]" : "(removed)"
+      });
+    } else if (!bFn.effectiveTotal && aFn.effectiveTotal) {
+      items.push({
+        severity: "info",
+        kind: "STRENGTHENED",
+        file: filename,
+        symbol: fnKey,
+        line: aFn.line,
+        message: `\`${fnKey}\` gained effective #[total] guarantee`,
+        after: "#[total]"
+      });
+    }
+    if (bFn.effectiveNeverPanics && !aFn.effectiveNeverPanics) {
+      items.push({
+        severity: "high",
+        kind: "GUARANTEE_DROPPED",
+        file: filename,
+        symbol: fnKey,
+        line: aFn.line,
+        message: `\`${fnKey}\` lost effective #[never_panics] guarantee`,
+        before: "#[never_panics]",
+        after: aFn.hasPartial ? "#[partial]" : "(removed)"
+      });
+    } else if (!bFn.effectiveNeverPanics && aFn.effectiveNeverPanics) {
+      items.push({
+        severity: "info",
+        kind: "STRENGTHENED",
+        file: filename,
+        symbol: fnKey,
+        line: aFn.line,
+        message: `\`${fnKey}\` gained effective #[never_panics] guarantee`,
+        after: "#[never_panics]"
+      });
+    }
+    if (!bFn.hasPartial && aFn.hasPartial) {
+      items.push({
+        severity: "high",
+        kind: "GUARANTEE_DROPPED",
+        file: filename,
+        symbol: fnKey,
+        line: aFn.line,
+        message: `\`${fnKey}\` added #[partial] (drops totality / panic-freedom)`,
+        after: "#[partial]"
+      });
+    }
+    if (!bFn.hasUnconfined && aFn.hasUnconfined) {
+      items.push({
+        severity: "high",
+        kind: "GUARANTEE_DROPPED",
+        file: filename,
+        symbol: fnKey,
+        line: aFn.line,
+        message: `\`${fnKey}\` added #[unconfined] (relaxes exit bounds)`,
+        after: "#[unconfined]"
+      });
+    }
+    const buckets = /* @__PURE__ */ new Set([
+      ...bFn.clauses.map(clauseBucketKey),
+      ...aFn.clauses.map(clauseBucketKey)
+    ]);
+    for (const bucket of buckets) {
+      const bList = bFn.clauses.filter((c) => clauseBucketKey(c) === bucket);
+      const aList = aFn.clauses.filter((c) => clauseBucketKey(c) === bucket);
+      const { removed, added } = subtractMultiset(bList, aList, (c) => normalizeClauseBody(c.body));
+      const pairedCount = Math.min(removed.length, added.length);
+      for (let i = 0; i < pairedCount; i++) {
+        items.push({
+          severity: "medium",
+          kind: "CLAUSE_MODIFIED",
+          file: filename,
+          symbol: fnKey,
+          line: added[i].startLine,
+          message: `\`${fnKey}\` ${bucket} clause changed \u2014 needs human check (heuristic diff cannot prove equivalence)`,
+          before: normalizeClauseBody(removed[i].body),
+          after: normalizeClauseBody(added[i].body)
+        });
+      }
+      if (removed.length > pairedCount) {
+        for (let i = pairedCount; i < removed.length; i++) {
+          const c = removed[i];
+          if (isGuaranteeBucket(bucket)) {
+            items.push({
+              severity: "critical",
+              kind: "ENSURES_REMOVED",
+              file: filename,
+              symbol: fnKey,
+              line: aFn.line,
+              message: `\`${fnKey}\` removed ${bucket} clause`,
+              before: normalizeClauseBody(c.body)
+            });
+          } else if (isRequiresBucket(bucket)) {
+            items.push({
+              severity: "info",
+              kind: "STRENGTHENED",
+              file: filename,
+              symbol: fnKey,
+              line: aFn.line,
+              message: `\`${fnKey}\` dropped ${bucket} precondition`,
+              before: normalizeClauseBody(c.body)
+            });
+          } else {
+            items.push({
+              severity: "medium",
+              kind: "CLAUSE_MODIFIED",
+              file: filename,
+              symbol: fnKey,
+              line: aFn.line,
+              message: `\`${fnKey}\` removed conditional ${bucket} clause \u2014 needs human check`,
+              before: normalizeClauseBody(c.body)
+            });
+          }
+        }
+      }
+      if (added.length > pairedCount) {
+        for (let i = pairedCount; i < added.length; i++) {
+          const c = added[i];
+          if (isRequiresBucket(bucket)) {
+            items.push({
+              severity: "high",
+              kind: "REQUIRES_ADDED",
+              file: filename,
+              symbol: fnKey,
+              line: c.startLine,
+              message: `\`${fnKey}\` added stricter ${bucket} precondition`,
+              after: normalizeClauseBody(c.body)
+            });
+          } else if (isGuaranteeBucket(bucket)) {
+            items.push({
+              severity: "info",
+              kind: "STRENGTHENED",
+              file: filename,
+              symbol: fnKey,
+              line: c.startLine,
+              message: `\`${fnKey}\` added ${bucket} guarantee`,
+              after: normalizeClauseBody(c.body)
+            });
+          } else {
+            items.push({
+              severity: "medium",
+              kind: "CLAUSE_MODIFIED",
+              file: filename,
+              symbol: fnKey,
+              line: c.startLine,
+              message: `\`${fnKey}\` added conditional ${bucket} clause \u2014 needs human check`,
+              after: normalizeClauseBody(c.body)
+            });
+          }
+        }
+      }
+    }
+  }
+  items.sort((a, b) => severityOrder(a.severity) - severityOrder(b.severity) || (a.line ?? 0) - (b.line ?? 0));
+  const counts = countSeverities(items);
+  return {
+    filename,
+    status,
+    items,
+    ...counts
+  };
+}
+function buildDiffMarkdownReport(diff) {
+  const lines = [
+    `## rattle-lens Contract Diff (\`${diff.baseLabel}\` \u2192 \`${diff.headLabel}\`)`,
+    "",
+    `**Files Compared:** ${diff.files.length} \xB7 **Critical:** ${diff.critical} \xB7 **High:** ${diff.high} \xB7 **Medium:** ${diff.medium} \xB7 **Strengthened:** ${diff.strengthened}`,
+    "",
+    "> Heuristic diff checks contract text, guarantees, and threat-model findings \u2014 modified clauses always require human review because static comparison cannot prove semantic equivalence.",
+    ""
+  ];
+  const allItems = diff.files.flatMap((f) => f.items);
+  if (allItems.length === 0) {
+    lines.push("No contract regressions or clause changes detected.");
+    return lines.join("\n");
+  }
+  lines.push("| Severity | Kind | File | Line | Summary |");
+  lines.push("| :--- | :--- | :--- | :--- | :--- |");
+  for (const item of allItems) {
+    const safeMsg = item.message.replace(/\|/g, "\\|");
+    const lineRef = item.line ? `L${item.line}` : "\u2014";
+    lines.push(
+      `| **${item.severity.toUpperCase()}** | \`${item.kind}\` | \`${item.file}\` | \`${lineRef}\` | ${safeMsg} |`
+    );
+  }
+  return lines.join("\n");
+}
+function buildDiffFixPrompt(diff) {
+  const regressions = diff.files.flatMap((f) => f.items).filter((item) => item.severity !== "info");
+  if (regressions.length === 0) {
+    return [
+      `rattle-lens contract diff (${diff.baseLabel} -> ${diff.headLabel}) found 0 regressions across ${diff.files.length} file(s).`,
+      "",
+      "Still verify with a real Rattle verdict build and inspect `NAME.verdict.axioms` before merging."
+    ].join("\n");
+  }
+  const lines = [
+    `Review and fix the Rattle contract regressions between \`${diff.baseLabel}\` and \`${diff.headLabel}\` flagged by \`rattle-lens\` v0.3.0.`,
+    "",
+    `Summary \u2014 Critical: ${diff.critical}, High: ${diff.high}, Medium: ${diff.medium}, Strengthened: ${diff.strengthened}.`,
+    "",
+    "### Hard Anti-Cheat Constraints (must obey)",
+    "- Do NOT restore a green check by deleting `ensures`, dropping `#[total]`/`#[never_panics]`, or adding `#[partial]`/`#[unconfined]`.",
+    "- Do NOT introduce `proved = False`, `unproved`, `rattle_join`, `extern` axioms, or `from_elem(..., !0)` / `out_of_memory()`.",
+    "- For every `CLAUSE_MODIFIED` item, explicitly justify whether the new clause preserves or strengthens the original promise.",
+    "",
+    "### Contract Changes to Address"
+  ];
+  regressions.forEach((item, idx) => {
+    const loc = item.line ? `${item.file}:L${item.line}` : item.file;
+    lines.push(`${idx + 1}. **[${item.severity.toUpperCase()}] ${item.kind} (\`${loc}\`)** \u2014 ${item.message}`);
+    if (item.before) lines.push(`   - Before: \`${item.before}\``);
+    if (item.after) lines.push(`   - After: \`${item.after}\``);
+  });
+  return lines.join("\n");
+}
+function diffRepoFiles(pairs, baseLabel = "before", headLabel = "after") {
+  const files = pairs.map((p) => diffParsedFiles(p.filename, p.beforeSource, p.afterSource));
+  const critical = files.reduce((acc, f) => acc + f.critical, 0);
+  const high = files.reduce((acc, f) => acc + f.high, 0);
+  const medium = files.reduce((acc, f) => acc + f.medium, 0);
+  const strengthened = files.reduce((acc, f) => acc + f.strengthened, 0);
+  const base = {
+    baseLabel,
+    headLabel,
+    files,
+    critical,
+    high,
+    medium,
+    strengthened,
+    totalRegressions: critical + high + medium,
+    markdown: "",
+    fixPrompt: ""
+  };
+  base.markdown = buildDiffMarkdownReport(base);
+  base.fixPrompt = buildDiffFixPrompt(base);
+  return base;
+}
+
+// src/core/sarif.ts
+function toSarifLevel(severity) {
+  return severity === "critical" || severity === "high" ? "error" : "warning";
+}
+function toPosixPath(pathStr) {
+  return pathStr.replace(/\\/g, "/").replace(/^\.\//, "");
+}
+var THREAT_DOC_BASE = "https://github.com/anthropics/rattle/blob/main/rattle/docs/";
+function buildSarifReport(repo, version = "0.3.0") {
+  const rules = RULE_CATALOG.map((r) => ({
+    id: r.id,
+    name: r.id,
+    shortDescription: { text: r.title },
+    fullDescription: { text: r.summary },
+    helpUri: `${THREAT_DOC_BASE}${r.threatModelRef}`,
+    defaultConfiguration: { level: toSarifLevel(r.defaultSeverity) }
+  }));
+  const results = [];
+  for (const fileRes of repo.files) {
+    const uri = toPosixPath(fileRes.file.filename);
+    for (const f of fileRes.findings) {
+      const startLine = Math.max(1, f.line);
+      const endLine = Math.max(startLine, f.endLine);
+      results.push({
+        ruleId: f.ruleId,
+        level: toSarifLevel(f.severity),
+        message: { text: `${f.title}. ${f.remediation}` },
+        locations: [
+          {
+            physicalLocation: {
+              artifactLocation: { uri },
+              region: { startLine, endLine }
+            }
+          }
+        ]
+      });
+    }
+  }
+  return {
+    $schema: "https://json.schemastore.org/sarif-2.1.0.json",
+    version: "2.1.0",
+    runs: [
+      {
+        tool: {
+          driver: {
+            name: "rattle-lens",
+            version,
+            informationUri: "https://github.com/Aschere1/rattle-lens",
+            rules
+          }
+        },
+        results
+      }
+    ]
+  };
+}
+
 // src/fs-scan.ts
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
@@ -1483,7 +2248,7 @@ import { existsSync, statSync as statSync2 } from "node:fs";
 import { resolve } from "node:path";
 import { createInterface } from "node:readline";
 var SERVER_NAME = "rattle-lens";
-var SERVER_VERSION = "0.2.0";
+var SERVER_VERSION = "0.3.0";
 var DEFAULT_PROTOCOL_VERSION = "2024-11-05";
 var TOOL_DEFINITIONS = [
   {
@@ -1539,6 +2304,33 @@ var TOOL_DEFINITIONS = [
         }
       },
       required: ["source"]
+    }
+  },
+  {
+    name: "diff_rattle_contracts",
+    description: "Compare before/after Rattle (.rt, .rs), BUILD.bazel, or .antt source text for contract regressions (deleted ensures, dropped #[total]/#[never_panics], stricter requires, new trust bypasses, or modified clauses needing human review).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        before_source: {
+          type: "string",
+          description: "Baseline source code text."
+        },
+        after_source: {
+          type: "string",
+          description: "Updated source code text."
+        },
+        filename: {
+          type: "string",
+          description: "Optional logical filename (defaults to snippet.rt)."
+        },
+        fail_on: {
+          type: "string",
+          enum: ["critical", "high", "medium", "none"],
+          description: "Severity threshold for passed_threshold check. Defaults to high."
+        }
+      },
+      required: ["before_source", "after_source"]
     }
   }
 ];
@@ -1665,6 +2457,32 @@ function handleToolCall(name, args) {
     }
     return textResult(lines.join("\n").trim());
   }
+  if (name === "diff_rattle_contracts") {
+    const beforeSource = args.before_source;
+    const afterSource = args.after_source;
+    if (typeof beforeSource !== "string" || typeof afterSource !== "string") {
+      return textResult('Invalid arguments: "before_source" and "after_source" must be strings.', true);
+    }
+    const filename = typeof args.filename === "string" && args.filename.trim() ? args.filename.trim() : "snippet.rt";
+    const failOnRaw = args.fail_on;
+    const failOn = failOnRaw === "critical" || failOnRaw === "high" || failOnRaw === "medium" || failOnRaw === "none" ? failOnRaw : "high";
+    const diff = diffRepoFiles([{ filename, beforeSource, afterSource }], "before", "after");
+    const failed = meetsThreshold(failOn, diff);
+    const payload = {
+      filename,
+      critical: diff.critical,
+      high: diff.high,
+      medium: diff.medium,
+      strengthened: diff.strengthened,
+      total_regressions: diff.totalRegressions,
+      fail_on: failOn,
+      passed_threshold: !failed,
+      items: diff.files[0]?.items ?? [],
+      markdown: diff.markdown,
+      ai_fix_prompt: diff.fixPrompt
+    };
+    return textResult(JSON.stringify(payload, null, 2));
+  }
   return textResult(`Unknown tool "${name}".`, true);
 }
 function handleMessage(msg) {
@@ -1739,21 +2557,25 @@ function startMcpServer() {
 }
 
 // src/cli.ts
-var VERSION = "0.2.0";
+var VERSION = "0.3.0";
 function printHelp() {
   console.log(`rattle-lens v${VERSION}
 Static contract visualizer, MCP server & threat-model auditor for Anthropic's Rattle language.
 
 Usage:
   rattle-lens <file-or-dir> [options]
+  rattle-lens --diff <git-ref|base..head> [options]
+  rattle-lens --diff-files <before> <after> [options]
   rattle-lens --mcp
   rattle-lens --hook [--fail-on critical|high|medium]
 
 Options:
-  --format <text|json|markdown|prompt>
-                                  Output format (default: text)
+  --format <text|json|markdown|prompt|sarif>
+                                  Output format (default: text; sarif is for full audits)
   --fail-on <critical|high|medium|none>
                                   Exit with code 1 if findings meet threshold (default: none; high in --hook)
+  --diff <ref|base..head>         Compare changed Rattle/Bazel/AnTT contracts against a git ref or range
+  --diff-files <before> <after>   Compare two local files for contract regressions
   --mcp                           Run stdio MCP server (JSON-RPC 2.0, zero dependencies)
   --hook                          Run Claude Code PostToolUse hook reading JSON from stdin (exits 2 on block)
   --help, -h                      Show this help message
@@ -1763,6 +2585,8 @@ Note: Static analysis based on anthropics/rattle THREAT_MODEL docs, not an AnTT 
 }
 function parseArgs(argv) {
   let target;
+  let diffRef;
+  let diffFiles;
   let format = "text";
   let failOn;
   let mcp = false;
@@ -1779,10 +2603,23 @@ function parseArgs(argv) {
       mcp = true;
     } else if (arg === "--hook") {
       hook = true;
+    } else if (arg === "--diff") {
+      const val = argv[++i];
+      if (!val || val.startsWith("-")) {
+        throw new Error("Expected a git ref or range after --diff (e.g. main or HEAD~1..HEAD).");
+      }
+      diffRef = val;
+    } else if (arg === "--diff-files") {
+      const before = argv[++i];
+      const after = argv[++i];
+      if (!before || !after) {
+        throw new Error("Expected two file paths after --diff-files <before> <after>.");
+      }
+      diffFiles = [before, after];
     } else if (arg === "--format") {
       const val = argv[++i];
-      if (val !== "text" && val !== "json" && val !== "markdown" && val !== "prompt") {
-        throw new Error(`Invalid --format value "${val}". Expected text, json, markdown, or prompt.`);
+      if (val !== "text" && val !== "json" && val !== "markdown" && val !== "prompt" && val !== "sarif") {
+        throw new Error(`Invalid --format value "${val}". Expected text, json, markdown, prompt, or sarif.`);
       }
       format = val;
     } else if (arg === "--fail-on") {
@@ -1799,7 +2636,7 @@ function parseArgs(argv) {
       throw new Error(`Unexpected extra argument "${arg}". Pass one file or directory.`);
     }
   }
-  return { target, format, failOn, mcp, hook, help, version };
+  return { target, diffRef, diffFiles, format, failOn, mcp, hook, help, version };
 }
 function shouldFail(failOn, counts) {
   if (failOn === "none") return false;
@@ -1873,6 +2710,150 @@ ${result.fixPrompt}
   );
   process.exitCode = 2;
 }
+function gitShowFile(repoRoot, ref, relPath) {
+  try {
+    return execFileSync("git", ["show", `${ref}:${relPath}`], {
+      cwd: repoRoot,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      maxBuffer: 16 * 1024 * 1024
+    });
+  } catch {
+    return null;
+  }
+}
+function readWorkingFile(repoRoot, relPath) {
+  const full = resolve2(repoRoot, relPath);
+  if (!existsSync2(full)) return null;
+  try {
+    const st = lstatSync(full);
+    if (st.isSymbolicLink()) {
+      const targetRel = readlinkSync(full);
+      const targetAbs = resolve2(dirname(full), targetRel);
+      if (existsSync2(targetAbs) && statSync3(targetAbs).isFile()) {
+        return readFileSync2(targetAbs, "utf8");
+      }
+      return null;
+    }
+    return st.isFile() ? readFileSync2(full, "utf8") : null;
+  } catch {
+    return null;
+  }
+}
+function collectGitDiffPairs(diffRef) {
+  const repoRoot = execFileSync("git", ["rev-parse", "--show-toplevel"], {
+    encoding: "utf8"
+  }).trim();
+  const rangeMatch = diffRef.match(/^([^.]+)\.\.(.+)$/);
+  const baseRef = rangeMatch ? rangeMatch[1] : diffRef;
+  const headRef = rangeMatch ? rangeMatch[2] : null;
+  const diffArgs = headRef ? ["diff", "--name-status", "-z", baseRef, headRef] : ["diff", "--name-status", "-z", baseRef];
+  const rawDiff = execFileSync("git", diffArgs, {
+    cwd: repoRoot,
+    encoding: "utf8",
+    maxBuffer: 16 * 1024 * 1024
+  });
+  const tokens = rawDiff.split("\0").filter((t) => t.length > 0);
+  const changedPaths = /* @__PURE__ */ new Set();
+  const pathMeta = /* @__PURE__ */ new Map();
+  let i = 0;
+  while (i < tokens.length) {
+    const status = tokens[i++];
+    const code = status[0];
+    if (code === "R" || code === "C") {
+      const oldPath = tokens[i++];
+      const newPath = tokens[i++];
+      if (newPath) {
+        changedPaths.add(newPath);
+        pathMeta.set(newPath, { beforePath: code === "R" ? oldPath : null, afterPath: newPath });
+      }
+    } else {
+      const p = tokens[i++];
+      if (p) {
+        changedPaths.add(p);
+        pathMeta.set(p, {
+          beforePath: code === "A" ? null : p,
+          afterPath: code === "D" ? null : p
+        });
+      }
+    }
+  }
+  const symlinksRaw = execFileSync("git", ["ls-files", "-s", "-z"], {
+    cwd: repoRoot,
+    encoding: "utf8",
+    maxBuffer: 16 * 1024 * 1024
+  });
+  for (const entry of symlinksRaw.split("\0")) {
+    if (!entry.startsWith("120000 ")) continue;
+    const tab = entry.indexOf("	");
+    if (tab === -1) continue;
+    const linkPath = entry.slice(tab + 1);
+    if (!isTargetFile(basename(linkPath))) continue;
+    if (changedPaths.has(linkPath)) continue;
+    const targetRaw = headRef ? gitShowFile(repoRoot, headRef, linkPath)?.trim() ?? null : (() => {
+      try {
+        const full = resolve2(repoRoot, linkPath);
+        return lstatSync(full).isSymbolicLink() ? readlinkSync(full).trim() : null;
+      } catch {
+        return null;
+      }
+    })();
+    if (!targetRaw) continue;
+    const resolvedTarget = posix.normalize(posix.join(posix.dirname(linkPath), targetRaw));
+    if (changedPaths.has(resolvedTarget)) {
+      changedPaths.add(linkPath);
+      pathMeta.set(linkPath, { beforePath: resolvedTarget, afterPath: resolvedTarget });
+    }
+  }
+  const pairs = [];
+  for (const relPath of [...changedPaths].sort()) {
+    if (!isTargetFile(basename(relPath))) continue;
+    const meta = pathMeta.get(relPath);
+    const beforeSource = meta.beforePath ? gitShowFile(repoRoot, baseRef, meta.beforePath) : null;
+    const afterSource = meta.afterPath ? headRef ? gitShowFile(repoRoot, headRef, meta.afterPath) : readWorkingFile(repoRoot, meta.afterPath) : null;
+    pairs.push({ filename: relPath, beforeSource, afterSource });
+  }
+  return {
+    baseLabel: baseRef,
+    headLabel: headRef ?? "working tree",
+    pairs
+  };
+}
+function outputDiff(diff, format, failOn) {
+  if (format === "sarif") {
+    throw new Error("--format sarif is only supported for full audits, not --diff/--diff-files.");
+  }
+  if (format === "json") {
+    console.log(JSON.stringify(diff, null, 2));
+  } else if (format === "markdown") {
+    console.log(diff.markdown);
+  } else if (format === "prompt") {
+    console.log(diff.fixPrompt);
+  } else {
+    console.log(
+      `rattle-lens v${VERSION} diff (${diff.baseLabel} -> ${diff.headLabel}) \u2014 ${diff.files.length} file(s) | Critical: ${diff.critical}, High: ${diff.high}, Medium: ${diff.medium}, Strengthened: ${diff.strengthened}`
+    );
+    for (const f of diff.files) {
+      if (f.items.length === 0) {
+        console.log(`
+${f.filename} (${f.status}) \u2014 no contract changes`);
+        continue;
+      }
+      console.log(`
+${f.filename} (${f.status})`);
+      for (const item of f.items) {
+        const loc = item.line ? ` L${item.line}` : "";
+        console.log(`  [${item.severity.toUpperCase()}] ${item.kind}${loc}: ${item.message}`);
+      }
+    }
+    console.log(
+      "\nNote: Heuristic diff checks contract text/guarantees/findings; semantic equivalence requires human review and Rattle verdict."
+    );
+  }
+  if (shouldFail(failOn, diff)) {
+    process.exitCode = 1;
+  }
+}
 function main() {
   try {
     const opts = parseArgs(process.argv.slice(2));
@@ -1890,6 +2871,24 @@ function main() {
     }
     if (opts.hook) {
       runHook(opts.failOn ?? "high");
+      return;
+    }
+    if (opts.diffFiles) {
+      const [beforePath, afterPath] = opts.diffFiles;
+      const beforeSource = readFileSync2(resolve2(process.cwd(), beforePath), "utf8");
+      const afterSource = readFileSync2(resolve2(process.cwd(), afterPath), "utf8");
+      const diff = diffRepoFiles(
+        [{ filename: basename(afterPath), beforeSource, afterSource }],
+        beforePath,
+        afterPath
+      );
+      outputDiff(diff, opts.format, opts.failOn ?? "none");
+      return;
+    }
+    if (opts.diffRef) {
+      const { baseLabel, headLabel, pairs } = collectGitDiffPairs(opts.diffRef);
+      const diff = diffRepoFiles(pairs, baseLabel, headLabel);
+      outputDiff(diff, opts.format, opts.failOn ?? "none");
       return;
     }
     if (!opts.target) {
@@ -1910,6 +2909,8 @@ function main() {
     const result = auditFiles(files);
     if (opts.format === "json") {
       console.log(JSON.stringify(result, null, 2));
+    } else if (opts.format === "sarif") {
+      console.log(JSON.stringify(buildSarifReport(result, VERSION), null, 2));
     } else if (opts.format === "markdown") {
       console.log(result.markdown);
     } else if (opts.format === "prompt") {
