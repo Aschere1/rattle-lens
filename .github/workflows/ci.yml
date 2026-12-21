@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    name: Build, test & smoke (Node ${{ matrix.node }})
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node: [20, 22]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build web and CLI bundle
+        run: npm run build
+
+      - name: Check committed CLI bundle is fresh
+        run: git diff --exit-code bin/rattle-lens.mjs
+
+      - name: Run test suite
+        run: npm test
+
+      - name: CLI smoke checks
+        run: |
+          set -euo pipefail
+          test "$(node bin/rattle-lens.mjs --version)" = "0.3.0"
+          TMPDIR_CI="$(mktemp -d)"
+          trap 'rm -rf "$TMPDIR_CI"' EXIT
+
+          cat > "$TMPDIR_CI/before.rt" <<'EOF'
+          #[total]
+          pub fn check(x: u32) -> u32
+              ensures { result ≡ x }
+          { x }
+          EOF
+
+          cat > "$TMPDIR_CI/after.rt" <<'EOF'
+          pub fn check(x: u32) -> u32 { x }
+          EOF
+
+          node bin/rattle-lens.mjs "$TMPDIR_CI/before.rt" --format markdown | grep -q "rattle-lens Audit"
+          node bin/rattle-lens.mjs "$TMPDIR_CI/before.rt" --format sarif | node -e "const d = JSON.parse(require('fs').readFileSync(0,'utf8')); if (d.version !== '2.1.0') process.exit(1);"
+          set +e
+          node bin/rattle-lens.mjs --diff-files "$TMPDIR_CI/before.rt" "$TMPDIR_CI/after.rt" --fail-on critical > /dev/null
+          DIFF_EXIT=$?
+          set -e
+          test "$DIFF_EXIT" -eq 1
+
+          echo '{"tool_input":{"file_path":"README.md"}}' | node bin/rattle-lens.mjs --hook --fail-on high
+
+          printf '%s\n' \
+            '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
+            | node bin/rattle-lens.mjs --mcp \
+            | grep -q "diff_rattle_contracts"
